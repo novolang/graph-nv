@@ -2,8 +2,6 @@
 // edge and the estimate to the goal as named functions the caller
 // supplies.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **THE COST IS A PROJECTION, NOT A BOUND.**  `GrGraph<N, E>` carries
 // whatever edge weight the caller chose — a struct with a distance and
 // a toll, a duration, a string — and nothing in `grbuild` does
@@ -43,7 +41,210 @@
 // published because A* with it IS Dijkstra, and that equivalence is the
 // first test anybody writes.
 
+use std.list
+use std.math
 use geompoint
+use grbuild
+use grfault
+
+// ── Private helpers ─────────────────────────────────────────────────
+
+// Whether a seen list marks a node.
+//
+// Bounds-guarded on both ends: a seen list is sized by `index_bound`,
+// and a caller passes an index that may be anything at all.
+fn been(seen: [Bool], node: Int) -> Bool
+    node >= 0 and node < list.len(seen) and seen[node]
+
+// The first node in a list that is not live, or `-1`.
+fn first_dead<N, E>(g: GrGraph<N, E>, nodes: [Int]) -> Int
+    var bad = 0 - 1
+    for n in nodes
+        if bad < 0 and not grbuild.is_live(g, n)
+            bad = n
+    bad
+
+// A list of `n` copies of a value.
+//
+// `list.zeros` is this for a list of `Int` zeros; a list of infinities
+// and a list of falses need the general form.
+fn filled<A>(n: Int, value: A) -> [A]
+    var out: [A] = list.map(0..n, i => value)
+    out
+
+// The edges leaving or entering a node, as a plain list.
+//
+// The node has already been checked by the caller, which is what makes
+// the empty list an honest answer here rather than a swallowed fault.
+fn edges_at<N, E>(g: GrGraph<N, E>, node: Int, d: GrDirection) -> [Int]
+    match grbuild.edges_of(g, node, d)
+        Ok(es) => es
+        Err(_) => []
+
+// The endpoint of an edge that is not `node`, or `-1`.
+//
+// An edge is stored once with a source and a target, and which of the
+// two a search moves to depends on the direction it walked the edge in:
+// the far end is the neighbour in both directions.
+fn far_end<E>(e: GrEdge<E>, node: Int) -> Int
+    if e.source == node
+        e.target
+    else
+        e.source
+
+// Whether edge `a` comes before edge `b` in the spanning order.
+//
+// By cost and then by ASCENDING INDEX, which is what makes two runs
+// over one graph take the edges in one order: equal-cost edges are told
+// apart by the index the caller can see and not by where a sort
+// happened to leave them.
+fn span_less<N, E>(g: GrGraph<N, E>, cost: fn(E) -> Float, a: Int, b: Int) -> Bool
+    let ea = g.edges[a]
+    let eb = g.edges[b]
+    let ca = cost(ea.weight)
+    let cb = cost(eb.weight)
+    if ca < cb
+        true
+    else if ca > cb
+        false
+    else
+        a < b
+
+// Two sorted index lists, merged into one.
+fn merge_edges<N, E>(g: GrGraph<N, E>, cost: fn(E) -> Float, a: [Int], b: [Int]) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    var j = 0
+    while i < list.len(a) or j < list.len(b)
+        var from_a = false
+        if i >= list.len(a)
+            from_a = false
+        else if j >= list.len(b)
+            from_a = true
+        else
+            from_a = not span_less(g, cost, b[j], a[i])
+        if from_a
+            out = list.push(out, a[i])
+            i = i + 1
+        else
+            out = list.push(out, b[j])
+            j = j + 1
+    out
+
+// Edge indices, in spanning order.
+//
+// A merge sort written out rather than `list.sort_by`, whose tie order
+// is unspecified: the order of equal-cost edges is a promise this
+// package makes to a caller diffing two runs, and a sort free to
+// arrange them either way would break it.
+fn sort_edges<N, E>(g: GrGraph<N, E>, cost: fn(E) -> Float, ids: [Int]) -> [Int]
+    if list.len(ids) <= 1
+        list.clone(ids)
+    else
+        let mid = list.len(ids) / 2
+        let left = sort_edges(g, cost, list.slice(ids, 0, mid))
+        let right = sort_edges(g, cost, list.slice(ids, mid, list.len(ids)))
+        merge_edges(g, cost, left, right)
+
+// The root of a node's set, flattening the path on the way up.
+fn uf_find(var parent: [Int], node: Int) -> Int
+    var root = node
+    while parent[root] != root
+        root = parent[root]
+    var at = node
+    while parent[at] != root
+        let next = parent[at]
+        parent[at] = root
+        at = next
+    root
+
+// The path to a goal, walked back through the two `came_*` lists a
+// search filled.
+//
+// A goal that was not reached is an EMPTY path and not a fault: a
+// caller asking for the path to a node in another piece of the graph
+// has asked an ordinary question, and `GrPath.cost` says infinity for
+// it.  A goal index the search never covered is a fault instead, for
+// the same reason a bad start is: it names a node that is not in the
+// graph.
+fn path_from(d: GrDistances, goal: Int) -> Result<GrPath, GrFault>
+    if goal < 0 or goal >= list.len(d.cost)
+        Err(GrNoSuchNode(goal, list.len(d.cost)))
+    else if was_reached(d, goal)
+        var nodes: [Int] = []
+        var edges: [Int] = []
+        var at = goal
+        while at >= 0
+            nodes = list.push(nodes, at)
+            if d.came_by[at] >= 0
+                edges = list.push(edges, d.came_by[at])
+            at = d.came_from[at]
+        Ok(GrPath { nodes: list.rev(nodes), edges: list.rev(edges), cost: d.cost[goal] })
+    else
+        Ok(GrPath { nodes: [], edges: [], cost: math.infinity() })
+
+// The one shortest-path search: Dijkstra when the heuristic is zero,
+// A* otherwise, from one start or from several.
+//
+// Every public search in this module is this function plus a decision
+// about what to do with the answer.  The cheapest unsettled node is
+// found by a scan rather than a priority queue: a heap would be a
+// second structure to keep in step with the distance list for the same
+// answer, and this package's `all_pairs` is `n^3` by its own signature.
+//
+// THE SEARCH STOPS at the goal when one is named, which is what makes a
+// point-to-point query cheaper than a whole-graph search; `goal` below
+// zero means "settle everything".  A negative edge cost is refused the
+// moment the search meets it, and a heuristic that sends the search
+// back into a settled node more cheaply is refused with the two costs.
+fn search<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection, cost: fn(E) -> Float,
+                heuristic: fn(Int) -> Float, goal: Int,
+                keep: fn(Int) -> Bool) -> Result<GrDistances, GrFault>
+    let bad = first_dead(g, starts)
+    if bad >= 0
+        return Err(GrNoSuchNode(bad, grbuild.node_count(g)))
+    let bound = grbuild.index_bound(g)
+    let inf = math.infinity()
+    var dist = filled(bound, inf)
+    var came_from = filled(bound, 0 - 1)
+    var came_by = filled(bound, 0 - 1)
+    var settled = filled(bound, false)
+    for s in starts
+        if keep(s)
+            dist[s] = 0.0
+    var going = true
+    while going
+        var pick = 0 - 1
+        var best = inf
+        for i in 0..bound
+            if not settled[i] and dist[i] < inf
+                let key = dist[i] + heuristic(i)
+                if key < best
+                    best = key
+                    pick = i
+        if pick < 0
+            going = false
+        else
+            settled[pick] = true
+            if pick == goal
+                going = false
+            else
+                for e in edges_at(g, pick, d)
+                    let edge = g.edges[e]
+                    let w = far_end(edge, pick)
+                    let step = cost(edge.weight)
+                    if step < 0.0
+                        return Err(GrNegativeWeight(e, step))
+                    if keep(w)
+                        let offer = dist[pick] + step
+                        if settled[w]
+                            if offer < dist[w]
+                                return Err(GrHeuristicInadmissible(w, dist[w], offer))
+                        else if offer < dist[w]
+                            dist[w] = offer
+                            came_by[w] = e
+                            came_from[w] = pick
+    Ok(GrDistances { cost: dist, came_by: came_by, came_from: came_from })
 
 // A path: the nodes it passes through and what it cost.
 pub struct GrPath
@@ -77,7 +278,7 @@ pub struct GrDistances
 // answer from the A* code path should not have to write a function that
 // returns zero.
 pub fn zero_heuristic(node: Int) -> Float
-    todo("graph-nv.grpath.zero_heuristic")
+    0.0
 
 // Every edge costs one.
 //
@@ -86,7 +287,7 @@ pub fn zero_heuristic(node: Int) -> Float
 // floats.  Published so the two can be compared, which is the second
 // test anybody writes.
 pub fn unit_cost<E>(weight: E) -> Float
-    todo("graph-nv.grpath.unit_cost")
+    1.0
 
 // The cheapest cost to every node from `start`.
 //
@@ -105,12 +306,12 @@ pub fn unit_cost<E>(weight: E) -> Float
 // ```
 pub fn dijkstra<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection, cost: fn(E) -> Float,
                       keep: fn(Int) -> Bool) -> Result<GrDistances, GrFault>
-    todo("graph-nv.grpath.dijkstra")
+    search(g, [start], d, cost, zero_heuristic, 0 - 1, keep)
 
 // The cheapest cost to every node from any of several starts.
 pub fn dijkstra_from<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection, cost: fn(E) -> Float,
                            keep: fn(Int) -> Bool) -> Result<GrDistances, GrFault>
-    todo("graph-nv.grpath.dijkstra_from")
+    search(g, starts, d, cost, zero_heuristic, 0 - 1, keep)
 
 // The cheapest path from `start` to `goal`.
 //
@@ -119,7 +320,11 @@ pub fn dijkstra_from<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection, cost
 // should not settle the whole graph.
 pub fn shortest_path<N, E>(g: GrGraph<N, E>, start: Int, goal: Int, d: GrDirection,
                            cost: fn(E) -> Float, keep: fn(Int) -> Bool) -> Result<GrPath, GrFault>
-    todo("graph-nv.grpath.shortest_path")
+    if not grbuild.is_live(g, goal)
+        return Err(GrNoSuchNode(goal, grbuild.node_count(g)))
+    let found = search(g, [start], d, cost, zero_heuristic, goal, keep)
+    let ds = found!
+    path_from(ds, goal)
 
 // The cheapest path, guided by an estimate of the remaining cost.
 //
@@ -129,7 +334,11 @@ pub fn shortest_path<N, E>(g: GrGraph<N, E>, start: Int, goal: Int, d: GrDirecti
 // why that is checked during the search rather than asserted.
 pub fn a_star<N, E>(g: GrGraph<N, E>, start: Int, goal: Int, d: GrDirection, cost: fn(E) -> Float,
                     heuristic: fn(Int) -> Float, keep: fn(Int) -> Bool) -> Result<GrPath, GrFault>
-    todo("graph-nv.grpath.a_star")
+    if not grbuild.is_live(g, goal)
+        return Err(GrNoSuchNode(goal, grbuild.node_count(g)))
+    let found = search(g, [start], d, cost, heuristic, goal, keep)
+    let ds = found!
+    path_from(ds, goal)
 
 // The path to a node, rebuilt from a completed search.
 //
@@ -137,11 +346,14 @@ pub fn a_star<N, E>(g: GrGraph<N, E>, start: Int, goal: Int, d: GrDirection, cos
 // another search — the reason `GrDistances` carries the two `came_*`
 // lists rather than only the costs.
 pub fn path_to(d: GrDistances, goal: Int) -> Result<GrPath, GrFault>
-    todo("graph-nv.grpath.path_to")
+    path_from(d, goal)
 
 // The cost to a node from a completed search.
 pub fn cost_to(d: GrDistances, node: Int) -> Float
-    todo("graph-nv.grpath.cost_to")
+    if node >= 0 and node < list.len(d.cost)
+        d.cost[node]
+    else
+        math.infinity()
 
 // Whether a node was reached at all.
 //
@@ -149,7 +361,7 @@ pub fn cost_to(d: GrDistances, node: Int) -> Float
 // a float against infinity at every call site is the comparison a
 // caller gets subtly wrong.
 pub fn was_reached(d: GrDistances, node: Int) -> Bool
-    todo("graph-nv.grpath.was_reached")
+    cost_to(d, node) < math.infinity()
 
 // The cheapest cost between every pair of nodes.
 //
@@ -160,7 +372,41 @@ pub fn was_reached(d: GrDistances, node: Int) -> Bool
 // return.  Answers the matrix flattened, row-major, `index_bound` wide.
 pub fn all_pairs<N, E>(g: GrGraph<N, E>, d: GrDirection, cost: fn(E) -> Float,
                        max_nodes: Int) -> Result<[Float], GrFault>
-    todo("graph-nv.grpath.all_pairs")
+    let n = grbuild.index_bound(g)
+    if n > max_nodes
+        return Err(GrBadLayoutParameter("node count", n as Float))
+    let inf = math.infinity()
+    var m = filled(n * n, inf)
+    for i in 0..n
+        m[i * n + i] = 0.0
+    for e in 0..grbuild.edge_count(g)
+        let edge = g.edges[e]
+        let step = cost(edge.weight)
+        if step < 0.0
+            return Err(GrNegativeWeight(e, step))
+        var from = edge.source
+        var to = edge.target
+        if d == GrIncoming
+            from = edge.target
+            to = edge.source
+        if step < m[from * n + to]
+            m[from * n + to] = step
+        // An undirected edge is followed EITHER WAY, which is the
+        // reading every other function in this package takes: the
+        // adjacency rows hold both endpoints, `to_csr` writes the far
+        // end, and `dijkstra` relaxes both directions.  A matrix that
+        // followed the stored orientation alone would answer a
+        // different graph from the one `dijkstra` answers on the same
+        // input, and say nothing about it.
+        if not grbuild.is_directed(g) and step < m[to * n + from]
+            m[to * n + from] = step
+    for k in 0..n
+        for i in 0..n
+            for j in 0..n
+                let via = m[i * n + k] + m[k * n + j]
+                if via < m[i * n + j]
+                    m[i * n + j] = via
+    Ok(m)
 
 // ── Spanning trees ──────────────────────────────────────────────────
 
@@ -182,19 +428,57 @@ pub fn all_pairs<N, E>(g: GrGraph<N, E>, d: GrDirection, cost: fn(E) -> Float,
 // caller diffing two layouts depends on.
 pub fn minimum_spanning_forest<N, E>(g: GrGraph<N, E>,
                                      cost: fn(E) -> Float) -> Result<[Int], GrFault>
-    todo("graph-nv.grpath.minimum_spanning_forest")
+    if grbuild.is_directed(g)
+        return Err(GrWrongDirectedness(false))
+    let bound = grbuild.index_bound(g)
+    var parent: [Int] = list.map(0..bound, i => i)
+    var ids: [Int] = list.map(0..grbuild.edge_count(g), e => e)
+    var taken: [Int] = []
+    for e in sort_edges(g, cost, ids)
+        let edge = g.edges[e]
+        let root_a = uf_find(var parent, edge.source)
+        let root_b = uf_find(var parent, edge.target)
+        if root_a != root_b
+            parent[root_b] = root_a
+            taken = list.push(taken, e)
+    Ok(taken)
 
 // The total cost of a minimum spanning forest.
 pub fn spanning_cost<N, E>(g: GrGraph<N, E>, edges: [Int],
                            cost: fn(E) -> Float) -> Result<Float, GrFault>
-    todo("graph-nv.grpath.spanning_cost")
+    var total = 0.0
+    for e in edges
+        if e < 0 or e >= grbuild.edge_count(g)
+            return Err(GrNoSuchEdge(e, grbuild.edge_count(g)))
+        let edge = g.edges[e]
+        total = total + cost(edge.weight)
+    Ok(total)
 
 // A breadth-first spanning tree from a node, as edge indices.
 //
 // The unweighted counterpart, and the structure a layered layout draws.
 pub fn spanning_tree_from<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
                                 keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grpath.spanning_tree_from")
+    if not grbuild.is_live(g, start)
+        return Err(GrNoSuchNode(start, grbuild.node_count(g)))
+    var seen = filled(grbuild.index_bound(g), false)
+    var out: [Int] = []
+    var queue: [Int] = []
+    if keep(start)
+        seen[start] = true
+        queue = list.push(queue, start)
+    while list.len(queue) > 0
+        var ahead: [Int] = []
+        for v in queue
+            for e in edges_at(g, v, d)
+                let edge = g.edges[e]
+                let w = far_end(edge, v)
+                if not been(seen, w) and keep(w)
+                    seen[w] = true
+                    out = list.push(out, e)
+                    ahead = list.push(ahead, w)
+        queue = ahead
+    Ok(out)
 
 // ── Geometry, where a graph has positions ───────────────────────────
 
@@ -207,7 +491,12 @@ pub fn spanning_tree_from<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
 // function in the caller's own module does, and a lambda here could
 // not.
 pub fn straight_line(positions: [geompoint.GeomPointF], from: Int, to: Int) -> Float
-    todo("graph-nv.grpath.straight_line")
+    if from < 0 or from >= list.len(positions)
+        0.0
+    else if to < 0 or to >= list.len(positions)
+        0.0
+    else
+        math.sqrt(geompoint.distance_sq(positions[from], positions[to]))
 
 // Whether a heuristic is admissible over every edge of a graph.
 //
@@ -219,4 +508,9 @@ pub fn straight_line(positions: [geompoint.GeomPointF], from: Int, to: Int) -> F
 // be wrong here", and the edge is named.
 pub fn heuristic_is_consistent<N, E>(g: GrGraph<N, E>, cost: fn(E) -> Float,
                                      heuristic: fn(Int) -> Float) -> [Int]
-    todo("graph-nv.grpath.heuristic_is_consistent")
+    var bad: [Int] = []
+    for e in 0..grbuild.edge_count(g)
+        let edge = g.edges[e]
+        if heuristic(edge.source) > cost(edge.weight) + heuristic(edge.target)
+            bad = list.push(bad, e)
+    bad

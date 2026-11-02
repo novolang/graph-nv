@@ -1,8 +1,6 @@
 // grlay.nv — layout: a position per node, as pure arithmetic over
 // geometry-nv points, with no canvas attached.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **A LAYOUT IS NUMBERS, AND DRAWING THEM IS SOMEBODY ELSE'S `[io]`.**
 // The plan's note for this package is "traversal and layout with no
 // canvas attached", and that is a layer decision as much as a scoping
@@ -46,8 +44,287 @@
 //                  schema or a module graph wants.
 //   force_directed for everything else.
 
+use std.list
+use std.math
 use geompoint
 use geomrect
+use grbuild
+use grfault
+use grwalk
+
+// ── Private helpers ─────────────────────────────────────────────────
+
+// The smaller of two floats.
+fn smaller(a: Float, b: Float) -> Float
+    if a < b
+        a
+    else
+        b
+
+// The smaller of two counts.
+fn fewer(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+// A list of `n` copies of one value.
+fn filled<A>(n: Int, value: A) -> [A]
+    // A counted loop and not `list.map(0..n, i => value)`: the element
+    // type may be a `@value` struct, and a closure cannot capture one
+    // (SPEC section 14.5).
+    var out: [A] = []
+    var made = 0
+    while made < n
+        out = list.push(out, value)
+        made = made + 1
+    out
+
+// The node's neighbours along an edge in either direction, or none.
+//
+// `grbuild.undirected_neighbors` answers a `Result` because a caller
+// may name a node that is not there; every use here has already checked
+// its own node.
+fn adjoint<N, E>(g: GrGraph<N, E>, node: Int) -> [Int]
+    match grbuild.undirected_neighbors(g, node)
+        Ok(ns) => ns
+        // cov: skip — both doors to this walk hand over layers whose nodes
+        // were checked live: reduce_crossings on the caller's list, and
+        // grwalk.layers for the ones it computed.
+        Err(_) => []
+
+// Whether a positions list has an entry for a node index.
+//
+// Bounds-guarded on both ends: a caller's index may be anything at all,
+// and a seed shorter than the graph is the mistake `check_seed`
+// exists to name.
+fn has_point(positions: [geompoint.GeomPointF], index: Int) -> Bool
+    index >= 0 and index < list.len(positions)
+
+// Whether a box has an interior to lay out in.
+fn box_ok(bounds: geomrect.GeomRectF) -> Bool
+    not geomrect.is_empty(bounds)
+
+// The first node index a seed is too short for, or `-1`.
+fn seed_missing<N, E>(g: GrGraph<N, E>, seed: [geompoint.GeomPointF]) -> Int
+    var missing = 0 - 1
+    for i in 0..grbuild.index_bound(g)
+        if missing < 0 and grbuild.is_live(g, i) and i >= list.len(seed)
+            missing = i
+    missing
+
+// The first of two node indices a seed has no point for, the source
+// preferred.
+fn missing_end(positions: [geompoint.GeomPointF], source: Int, target: Int) -> Int
+    if has_point(positions, source)
+        target
+    else
+        source
+
+// Whether a set of force parameters can produce a layout.
+//
+// A negative repulsion, attraction or temperature is a layout that
+// pushes the wrong way or moves backwards; a step count of zero is a
+// layout that runs no steps and answers its seed; an ideal length of
+// zero divides by zero.  Clamping to a box with no interior collapses
+// every node onto one point, which `geomrect.clamp_point` answers as
+// the origin.
+fn params_ok(p: GrForceParams) -> Bool
+    p.ideal_length > 0.0 and p.repulsion >= 0.0 and p.attraction >= 0.0
+        and p.initial_temperature >= 0.0 and p.steps > 0
+        and (not p.clamp_to_bounds or box_ok(p.bounds))
+
+// The first thing wrong with a set of force parameters, named.
+fn bad_param(p: GrForceParams) -> GrFault
+    if p.ideal_length <= 0.0
+        GrBadLayoutParameter("ideal_length", p.ideal_length)
+    else if p.repulsion < 0.0
+        GrBadLayoutParameter("repulsion", p.repulsion)
+    else if p.attraction < 0.0
+        GrBadLayoutParameter("attraction", p.attraction)
+    else if p.initial_temperature < 0.0
+        GrBadLayoutParameter("initial_temperature", p.initial_temperature)
+    else if p.steps <= 0
+        GrBadLayoutParameter("steps", p.steps as Float)
+    else
+        GrBadLayoutParameter("bounds", geomrect.width(p.bounds))
+
+// How much of a step's force is applied: the cooling schedule, falling
+// linearly from `initial_temperature` to nothing over `steps`.
+fn temperature(p: GrForceParams, step: Int) -> Float
+    if step >= p.steps
+        0.0
+    else
+        p.initial_temperature * (1.0 - step as Float / p.steps as Float)
+
+// A deterministic value in `[0, 1)` from an index and a salt.
+//
+// A fixed mix of shifts and multiplies, written out rather than taken
+// from a library this package does not depend on.  It is not random and
+// not pretending to be: what it has to be is a pure function of the
+// index, bounded, and free of the pattern a reader would notice — a
+// scatter that lines up on a diagonal is the failure mode, which is why
+// the salt enters the mix rather than being added after it.
+//
+// `@wrapping` because a hash is the one place the arithmetic is
+// supposed to overflow: `+` and `*` on `Int` trap, and a trap is not a
+// hash.
+@wrapping
+fn seed_value(index: Int, salt: Int) -> Float
+    var z = index + salt * 7919
+    z = (z ^ (z >>> 33)) * 7109453100751455733
+    z = (z ^ (z >>> 33)) * 5450725464700345029
+    z = z ^ (z >>> 33)
+    (z >>> 11) as Float / 9007199254740992.0
+
+// A deep copy of a list of layers: `list.clone` copies one level.
+fn copy_layers(layers: [[Int]]) -> [[Int]]
+    var out: [[Int]] = list.map(layers, layer => list.clone(layer))
+    out
+
+// Which layer each node is in and where within it, or `-1` and `-1` for
+// a node no layer holds.
+fn layer_map(layers: [[Int]], bound: Int) -> ([Int], [Int])
+    var of_layer = filled(bound, 0 - 1)
+    var at = filled(bound, 0 - 1)
+    for k in 0..list.len(layers)
+        for j in 0..list.len(layers[k])
+            let node = layers[k][j]
+            if node >= 0 and node < bound
+                of_layer[node] = k
+                at[node] = j
+    (of_layer, at)
+
+// The average position, within the layer `wanted`, of a node's
+// neighbours there — or the node's own position when it has none, which
+// keeps a node with no neighbours where it was instead of pinning it to
+// the top of its layer.
+fn barycentre<N, E>(g: GrGraph<N, E>, node: Int, of_layer: [Int], at: [Int], wanted: Int) -> Float
+    var total = 0.0
+    var count = 0
+    for w in adjoint(g, node)
+        if w >= 0 and w < list.len(of_layer) and of_layer[w] == wanted
+            total = total + at[w] as Float
+            count = count + 1
+    if count == 0
+        at[node] as Float
+    else
+        total / count as Float
+
+// An insertion sort of a layer by a key per entry.
+//
+// Hand-written rather than `list.sort_by`, whose ties are unspecified:
+// two nodes with the same barycentre have to keep the order they came
+// in, or a sweep over a graph with no crossings still reshuffles it and
+// `crossing_count` before and after says nothing.
+fn sort_layer(layer: [Int], keys: [Float]) -> [Int]
+    var nodes = list.clone(layer)
+    var ks = list.clone(keys)
+    for i in 1..list.len(nodes)
+        let key = ks[i]
+        let node = nodes[i]
+        var j = i
+        while j > 0 and ks[j - 1] > key
+            ks[j] = ks[j - 1]
+            nodes[j] = nodes[j - 1]
+            j = j - 1
+        ks[j] = key
+        nodes[j] = node
+    nodes
+
+// One layer reordered against the layer beside it.
+fn sweep_layer<N, E>(g: GrGraph<N, E>, layer: [Int], of_layer: [Int], at: [Int],
+                     wanted: Int) -> [Int]
+    var keys: [Float] = list.map(0..list.len(layer), j => barycentre(g, layer[j], of_layer, at, wanted))
+    sort_layer(layer, keys)
+
+// `sweeps` barycentre passes over the layers, alternating the direction
+// the reference comes from.
+fn barycentre_sweeps<N, E>(g: GrGraph<N, E>, layers: [[Int]], sweeps: Int) -> [[Int]]
+    var current = copy_layers(layers)
+    let bound = grbuild.index_bound(g)
+    var down = true
+    for s in 0..sweeps
+        for k in 0..list.len(current)
+            var wanted = k - 1
+            var usable = k > 0
+            if not down
+                wanted = k + 1
+                usable = k + 1 < list.len(current)
+            if usable
+                let m = layer_map(current, bound)
+                current[k] = sweep_layer(g, current[k], m.0, m.1, wanted)
+        if down
+            down = false
+        else
+            down = true
+    current
+
+// Component indices, largest component first, ties by the earlier
+// index — so the radii a caller sees grow with the size of a component
+// and two components of one size still get two rings.
+fn rings_by_size(parts: [[Int]]) -> [Int]
+    var order: [Int] = list.map(0..list.len(parts), k => k)
+    for i in 1..list.len(order)
+        let key = order[i]
+        var j = i
+        while j > 0 and list.len(parts[order[j - 1]]) < list.len(parts[key])
+            order[j] = order[j - 1]
+            j = j - 1
+        order[j] = key
+    order
+
+// The points a layered order draws into a box.
+//
+// `vertical` picks which axis the layers advance along: vertical layers
+// are rows, advancing down `y`, with the nodes of a layer spread along
+// `x`; a horizontal layout is the same thing with the two swapped.
+// Layer `k` of `rows` sits at the middle of its band and node `j` of
+// `n` at the middle of its slot, so a single layer comes out centred
+// rather than against an edge.
+fn lay_out<N, E>(g: GrGraph<N, E>, levels: [[Int]], bounds: geomrect.GeomRectF,
+                 vertical: Bool) -> [geompoint.GeomPointF]
+    let ordered = barycentre_sweeps(g, levels, 4)
+    let rows = list.len(ordered)
+    let center = geomrect.center(bounds)
+    var along = geomrect.height(bounds)
+    var across = geomrect.width(bounds)
+    if not vertical
+        along = geomrect.width(bounds)
+        across = geomrect.height(bounds)
+    var out = filled(grbuild.index_bound(g), center)
+    for k in 0..rows
+        let layer = ordered[k]
+        let count = list.len(layer)
+        for j in 0..count
+            let a = (k as Float + 0.5) * along / rows as Float
+            let b = (j as Float + 0.5) * across / count as Float
+            var x = bounds.min.x + b
+            var y = bounds.min.y + a
+            if not vertical
+                x = bounds.min.x + a
+                y = bounds.min.y + b
+            out[layer[j]] = geompoint.ptf(x, y)
+    out
+
+// The layout `p.steps` steps of force bring a seed to.
+//
+// Recursive rather than a loop so that a mid-run refusal is the tail's
+// `Result` rather than a `return` out of a match arm inside a loop; the
+// depth is the caller's step count, which is a layout setting and not a
+// graph size.
+fn run_steps<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF], p: GrForceParams,
+                   s: Int) -> Result<[geompoint.GeomPointF], GrFault>
+    if s >= p.steps
+        Ok(positions[:])
+    else
+        let done = force_step(g, positions, p, s)
+        match done
+            // cov: skip — force_directed checks params_ok and seed_missing
+            // first, which are the same predicates force_step applies, and
+            // s counts up from zero so its step check cannot fire.
+            Err(f)  => Err(f)
+            Ok(one) => run_steps(g, one.positions, p, s + 1)
 
 // How far a force-directed step moved every node, and how the layout is
 // progressing.
@@ -96,7 +373,9 @@ pub struct GrForceParams
 //     println("${grlay.default_force_params().steps}")
 // ```
 pub fn default_force_params() -> GrForceParams
-    todo("graph-nv.grlay.default_force_params")
+    GrForceParams { repulsion: 1.0, attraction: 1.0, ideal_length: 10.0,
+                    initial_temperature: 1.0, steps: 100,
+                    clamp_to_bounds: false, bounds: geomrect.empty() }
 
 // The parameters scaled to a bounding box.
 //
@@ -105,7 +384,15 @@ pub fn default_force_params() -> GrForceParams
 // count, which is the one relationship that has to hold for a layout to
 // fill its box rather than collapse into a corner.
 pub fn force_params_for(bounds: geomrect.GeomRectF, node_count: Int) -> GrForceParams
-    todo("graph-nv.grlay.force_params_for")
+    let box = geomrect.normalize(bounds)
+    var count = node_count
+    if count < 1
+        count = 1
+    let ideal = math.sqrt(geomrect.area(box) / count as Float)
+    let scale = ideal / 10.0
+    GrForceParams { repulsion: scale, attraction: scale, ideal_length: ideal,
+                    initial_temperature: scale, steps: 100,
+                    clamp_to_bounds: true, bounds: box }
 
 // ── The three layouts ───────────────────────────────────────────────
 
@@ -116,7 +403,18 @@ pub fn force_params_for(bounds: geomrect.GeomRectF, node_count: Int) -> GrForceP
 // a pure function of the node count.
 pub fn circular<N, E>(g: GrGraph<N, E>, center: geompoint.GeomPointF,
                       radius: Float) -> Result<[geompoint.GeomPointF], GrFault>
-    todo("graph-nv.grlay.circular")
+    if grbuild.node_count(g) == 0
+        return Err(GrEmptyGraph)
+    if radius <= 0.0
+        return Err(GrBadLayoutParameter("radius", radius))
+    let bound = grbuild.index_bound(g)
+    let turn = 2.0 * math.pi()
+    var out: [geompoint.GeomPointF] = []
+    for i in 0..bound
+        let angle = turn * i as Float / bound as Float
+        out = list.push(out, geompoint.ptf(center.x + radius * math.cos(angle),
+                                           center.y + radius * math.sin(angle)))
+    Ok(out)
 
 // Nodes on concentric circles, one per connected component.
 //
@@ -126,7 +424,24 @@ pub fn circular<N, E>(g: GrGraph<N, E>, center: geompoint.GeomPointF,
 // size, which is the part that is fiddly.
 pub fn circular_by_component<N, E>(g: GrGraph<N, E>,
                                    bounds: geomrect.GeomRectF) -> Result<[geompoint.GeomPointF], GrFault>
-    todo("graph-nv.grlay.circular_by_component")
+    if grbuild.node_count(g) == 0
+        return Err(GrEmptyGraph)
+    if not box_ok(bounds)
+        return Err(GrBadLayoutParameter("bounds", geomrect.width(bounds)))
+    let parts = grwalk.component_nodes(g)
+    let count = list.len(parts)
+    let order = rings_by_size(parts)
+    let center = geomrect.center(bounds)
+    let outer = smaller(geomrect.width(bounds), geomrect.height(bounds)) / 2.0
+    var out = filled(grbuild.index_bound(g), center)
+    for k in 0..count
+        let ring = parts[order[k]]
+        let radius = outer * (k as Float + 1.0) / count as Float
+        for j in 0..list.len(ring)
+            let angle = 2.0 * math.pi() * j as Float / list.len(ring) as Float
+            out[ring[j]] = geompoint.ptf(center.x + radius * math.cos(angle),
+                                         center.y + radius * math.sin(angle))
+    Ok(out)
 
 // A layered layout for a directed acyclic graph.
 //
@@ -140,7 +455,13 @@ pub fn circular_by_component<N, E>(g: GrGraph<N, E>,
 // that is the honest answer rather than an option on this function.
 pub fn layered<N, E>(g: GrGraph<N, E>, bounds: geomrect.GeomRectF,
                      vertical: Bool) -> Result<[geompoint.GeomPointF], GrFault>
-    todo("graph-nv.grlay.layered")
+    if grbuild.node_count(g) == 0
+        return Err(GrEmptyGraph)
+    if not box_ok(bounds)
+        return Err(GrBadLayoutParameter("bounds", geomrect.width(bounds)))
+    let found = grwalk.layers(g)
+    let levels = found!
+    Ok(lay_out(g, levels, bounds, vertical))
 
 // The order of the nodes within each layer, with crossings reduced.
 //
@@ -152,14 +473,48 @@ pub fn layered<N, E>(g: GrGraph<N, E>, bounds: geomrect.GeomRectF,
 // ordering rather than have this one imposed.
 pub fn reduce_crossings<N, E>(g: GrGraph<N, E>, layers: [[Int]],
                               sweeps: Int) -> Result<[[Int]], GrFault>
-    todo("graph-nv.grlay.reduce_crossings")
+    if sweeps < 0
+        return Err(GrBadLayoutParameter("sweeps", sweeps as Float))
+    for k in 0..list.len(layers)
+        for j in 0..list.len(layers[k])
+            if not grbuild.is_live(g, layers[k][j])
+                return Err(GrNoSuchNode(layers[k][j], grbuild.node_count(g)))
+    Ok(barycentre_sweeps(g, layers, sweeps))
 
 // How many edge crossings a layered ordering has.
 //
 // The number `reduce_crossings` reduces, published so a caller can see
 // whether more sweeps paid — and so a test can assert that they did.
 pub fn crossing_count<N, E>(g: GrGraph<N, E>, layers: [[Int]]) -> Int
-    todo("graph-nv.grlay.crossing_count")
+    let bound = grbuild.index_bound(g)
+    let m = layer_map(layers, bound)
+    let of_layer = m.0
+    let at = m.1
+    var crossings = 0
+    for k in 0..list.len(layers)
+        var left: [Int] = []
+        var right: [Int] = []
+        for e in 0..grbuild.edge_count(g)
+            let edge = g.edges[e]
+            let s = edge.source
+            let t = edge.target
+            var a = 0 - 1
+            var b = 0 - 1
+            if s >= 0 and s < bound and t >= 0 and t < bound
+                if of_layer[s] == k and of_layer[t] == k + 1
+                    a = at[s]
+                    b = at[t]
+                else if of_layer[t] == k and of_layer[s] == k + 1
+                    a = at[t]
+                    b = at[s]
+            if a >= 0 and b >= 0
+                left = list.push(left, a)
+                right = list.push(right, b)
+        for i in 0..list.len(left)
+            for j in i + 1..list.len(left)
+                if (left[i] - left[j]) * (right[i] - right[j]) < 0
+                    crossings = crossings + 1
+    crossings
 
 // One force-directed step over a set of positions.
 //
@@ -169,7 +524,83 @@ pub fn crossing_count<N, E>(g: GrGraph<N, E>, layers: [[Int]]) -> Int
 // on every machine.
 pub fn force_step<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF], p: GrForceParams,
                         step: Int) -> Result<GrLayoutStep, GrFault>
-    todo("graph-nv.grlay.force_step")
+    if not params_ok(p)
+        return Err(bad_param(p))
+    if step < 0
+        return Err(GrBadLayoutParameter("step", step as Float))
+    let missing = seed_missing(g, positions)
+    if missing >= 0
+        return Err(GrNoSuchNode(missing, list.len(positions)))
+    let bound = grbuild.index_bound(g)
+    let k = p.ideal_length
+    let temp = temperature(p, step)
+    // Force accumulates per node, in two parallel lists rather than a
+    // vector struct per node: this is the inner loop of the whole
+    // package and the arithmetic on two floats is the same shape
+    // `geompoint` would box.
+    var fx = filled(bound, 0.0)
+    var fy = filled(bound, 0.0)
+    for i in 0..bound
+        if grbuild.is_live(g, i)
+            let ax = positions[i].x
+            let ay = positions[i].y
+            for j in i + 1..bound
+                if grbuild.is_live(g, j)
+                    let dx = ax - positions[j].x
+                    let dy = ay - positions[j].y
+                    var d2 = dx * dx + dy * dy
+                    if d2 < 0.0000000001
+                        // Two nodes on one point: the repulsion is
+                        // infinite, and a floor on the divisor is the
+                        // honest rounding.  The step is capped by the
+                        // temperature either way, so the first step
+                        // separates them and the next one is finite.
+                        d2 = 0.0000000001
+                    let f = p.repulsion * k * k / d2
+                    fx[i] = fx[i] + dx * f
+                    fy[i] = fy[i] + dy * f
+                    fx[j] = fx[j] - dx * f
+                    fy[j] = fy[j] - dy * f
+    // An edge pulls its endpoints together.  No division by the
+    // distance here: the force along the unit vector times `d² / k` is
+    // the vector itself times `d / k`, which is zero at zero distance
+    // rather than a division by it.
+    for e in 0..grbuild.edge_count(g)
+        let edge = g.edges[e]
+        let a = edge.source
+        let b = edge.target
+        if a != b and has_point(positions, a) and has_point(positions, b)
+            let dx = positions[b].x - positions[a].x
+            let dy = positions[b].y - positions[a].y
+            let d = math.sqrt(dx * dx + dy * dy)
+            let f = p.attraction * d / k
+            fx[a] = fx[a] + dx * f
+            fy[a] = fy[a] + dy * f
+            fx[b] = fx[b] - dx * f
+            fy[b] = fy[b] - dy * f
+    var out: [geompoint.GeomPointF] = []
+    var moved = 0.0
+    for n in 0..bound
+        var x = 0.0
+        var y = 0.0
+        if has_point(positions, n)
+            x = positions[n].x
+            y = positions[n].y
+        if grbuild.is_live(g, n) and has_point(positions, n)
+            let mag = math.sqrt(fx[n] * fx[n] + fy[n] * fy[n])
+            if mag > 0.0
+                let reach = smaller(mag, temp)
+                x = x + fx[n] * (reach / mag)
+                y = y + fy[n] * (reach / mag)
+            if p.clamp_to_bounds
+                let q = geomrect.clamp_point(p.bounds, geompoint.ptf(x, y))
+                x = q.x
+                y = q.y
+        if has_point(positions, n)
+            moved = moved + math.sqrt(geompoint.distance_sq(positions[n],
+                                                            geompoint.ptf(x, y)))
+        out = list.push(out, geompoint.ptf(x, y))
+    Ok(GrLayoutStep { positions: out, displacement: moved, step: step + 1 })
 
 // `p.steps` force-directed steps from a seed.
 //
@@ -178,7 +609,13 @@ pub fn force_step<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF], p: 
 // than a convergence tolerance.
 pub fn force_directed<N, E>(g: GrGraph<N, E>, seed: [geompoint.GeomPointF],
                             p: GrForceParams) -> Result<[geompoint.GeomPointF], GrFault>
-    todo("graph-nv.grlay.force_directed")
+    if not params_ok(p)
+        return Err(bad_param(p))
+    let missing = seed_missing(g, seed)
+    if missing < 0
+        run_steps(g, seed, p, 0)
+    else
+        Err(GrNoSuchNode(missing, list.len(seed)))
 
 // ── Seeds ───────────────────────────────────────────────────────────
 
@@ -190,7 +627,15 @@ pub fn force_directed<N, E>(g: GrGraph<N, E>, seed: [geompoint.GeomPointF],
 // same graph seeds the same way on every machine and two runs draw the
 // same picture.
 pub fn seed_from_hash(count: Int, bounds: geomrect.GeomRectF) -> [geompoint.GeomPointF]
-    todo("graph-nv.grlay.seed_from_hash")
+    let w = geomrect.width(bounds)
+    let h = geomrect.height(bounds)
+    var out: [geompoint.GeomPointF] = []
+    var i = 0
+    while i < count
+        out = list.push(out, geompoint.ptf(bounds.min.x + seed_value(i, 0) * w,
+                                           bounds.min.y + seed_value(i, 1) * h))
+        i = i + 1
+    out
 
 // A seed a caller supplies, checked against the graph.
 //
@@ -198,13 +643,17 @@ pub fn seed_from_hash(count: Int, bounds: geomrect.GeomRectF) -> [geompoint.Geom
 // list that is not `index_bound` long lays out some nodes and reads
 // past the end for the rest.
 pub fn check_seed<N, E>(g: GrGraph<N, E>, seed: [geompoint.GeomPointF]) -> [GrFault]
-    todo("graph-nv.grlay.check_seed")
+    var faults: [GrFault] = []
+    for i in 0..grbuild.index_bound(g)
+        if grbuild.is_live(g, i) and i >= list.len(seed)
+            faults = list.push(faults, GrNoSuchNode(i, list.len(seed)))
+    faults
 
 // ── Reading a layout ────────────────────────────────────────────────
 
 // The box a layout occupies.
 pub fn layout_bounds(positions: [geompoint.GeomPointF]) -> geomrect.GeomRectF
-    todo("graph-nv.grlay.layout_bounds")
+    geomrect.bounding(positions)
 
 // A layout scaled and translated to fill a box.
 //
@@ -214,7 +663,25 @@ pub fn layout_bounds(positions: [geompoint.GeomPointF]) -> geomrect.GeomRectF
 // entangled with the physics.
 pub fn fit_to(positions: [geompoint.GeomPointF], bounds: geomrect.GeomRectF,
               margin: Float) -> [geompoint.GeomPointF]
-    todo("graph-nv.grlay.fit_to")
+    let src = geomrect.bounding(positions)
+    let inner = geomrect.inset(bounds, margin, margin, margin, margin)
+    if geomrect.is_empty(src) or geomrect.is_empty(inner)
+        // Nothing to fit, or nowhere to fit it: a point, a layout of
+        // one node, a margin that ate the box.  The points come back as
+        // they were rather than divided by a zero extent.
+        list.clone(positions)
+    else
+        // One scale, so the shape is preserved, and the leftover of the
+        // longer axis becomes the centring offset.
+        let scale = smaller(geomrect.width(inner) / geomrect.width(src),
+                            geomrect.height(inner) / geomrect.height(src))
+        let dx = (geomrect.width(inner) - geomrect.width(src) * scale) / 2.0
+        let dy = (geomrect.height(inner) - geomrect.height(src) * scale) / 2.0
+        var out: [geompoint.GeomPointF] = []
+        for p in positions
+            out = list.push(out, geompoint.ptf(inner.min.x + dx + (p.x - src.min.x) * scale,
+                                               inner.min.y + dy + (p.y - src.min.y) * scale))
+        out
 
 // The two endpoints of an edge, as points.
 //
@@ -224,7 +691,13 @@ pub fn fit_to(positions: [geompoint.GeomPointF], bounds: geomrect.GeomRectF,
 // renderer needs to know that rather than drawing a zero-length line.
 pub fn edge_points<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF],
                          edge: Int) -> Result<(geompoint.GeomPointF, geompoint.GeomPointF), GrFault>
-    todo("graph-nv.grlay.edge_points")
+    let found = grbuild.edge_at(g, edge)
+    let ed = found!
+    if has_point(positions, ed.source) and has_point(positions, ed.target)
+        Ok((positions[ed.source], positions[ed.target]))
+    else
+        Err(GrNoSuchNode(missing_end(positions, ed.source, ed.target),
+                         list.len(positions)))
 
 // How far the two layouts moved each node, in total.
 //
@@ -232,7 +705,10 @@ pub fn edge_points<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF],
 // stable under a change, or an animation that interpolates between
 // them.
 pub fn total_displacement(before: [geompoint.GeomPointF], after: [geompoint.GeomPointF]) -> Float
-    todo("graph-nv.grlay.total_displacement")
+    var total = 0.0
+    for i in 0..fewer(list.len(before), list.len(after))
+        total = total + math.sqrt(geompoint.distance_sq(before[i], after[i]))
+    total
 
 // The positions interpolated between two layouts.
 //
@@ -241,4 +717,12 @@ pub fn total_displacement(before: [geompoint.GeomPointF], after: [geompoint.Geom
 // is `after`.
 pub fn interpolate(before: [geompoint.GeomPointF], after: [geompoint.GeomPointF],
                    t: Float) -> [geompoint.GeomPointF]
-    todo("graph-nv.grlay.interpolate")
+    var out: [geompoint.GeomPointF] = []
+    for i in 0..fewer(list.len(before), list.len(after))
+        if t <= 0.0
+            out = list.push(out, before[i])
+        else if t >= 1.0
+            out = list.push(out, after[i])
+        else
+            out = list.push(out, geompoint.lerp(before[i], after[i], t))
+    out

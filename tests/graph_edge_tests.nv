@@ -1,0 +1,1397 @@
+// graph_edge_tests.nv — the cases the release suite leaves out: a cycle
+// long enough for a recursive walk to be caught by it, a node no start
+// can reach, a self-loop and a duplicate edge as the two separate cases
+// they are, and the branches of the layouts and the DOT writer that no
+// release test reaches.
+//
+// THE CASES ARE THE EDGES THAT ARE NOT PAIRS.  A graph library is at
+// its most silent where an edge is not two distinct endpoints: a
+// self-loop and a second copy of an edge are both ordinary in a build
+// graph, an adjacency list collapses both without a word, and every
+// answer that depends on which one it is — degree, cycle, the DOT
+// write — is pinned here against the reading this package documents.
+
+use std.test
+use std.list
+use std.str
+use std.bytes
+use grbuild
+use grwalk
+use grpath
+use grlay
+use grdot
+use grfault
+use geompoint
+use geomrect
+
+// The cost projection, declared here and concrete: a generic named
+// function does not resolve in this position today.
+fn edge_cost(w: Float) -> Float
+    w
+
+// Every edge costs one, concretely.
+fn unit(w: Float) -> Float
+    1.0
+
+// A directed cycle 0 -> 1 -> ... -> count-1 -> 0.
+fn ring(count: Int) -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    for i in 0..count
+        g = grbuild.add_node(g, "n").0
+    for i in 0..count
+        var next = i + 1
+        if next == count
+            next = 0
+        g = match grbuild.add_edge(g, i, next, 1.0)
+            Ok(r)  => r.0
+            Err(_) => g
+    g
+
+// 0 -> 1 -> 2, and a node 3 joined to nothing.
+fn chain_and_island() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// 0 -> 1 and 2 -> 0, directed.
+fn pair_directed() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// The same two edges, undirected.
+fn pair_undirected() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// A square 0-1-2-3-0, every side costing one, plus a heavy diagonal.
+fn square() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 2, 9.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// 0 - 1 - 2 and the direct arc 0 - 2, on a line whose costs are the
+// distances a caller can also write down as a heuristic.
+fn line_graph() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 1, 2.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 3.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 2, 5.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// The line the graph above draws itself on.
+fn line_positions() -> [geompoint.GeomPointF]
+    [geompoint.ptf(0.0, 0.0), geompoint.ptf(2.0, 0.0), geompoint.ptf(5.0, 0.0)]
+
+// The straight-line estimate to node 2, as a named function: a caller
+// with positions closes over them in its own module, which a test
+// cannot do.
+fn line_heuristic(node: Int) -> Float
+    if node == 1
+        2.0
+    else if node == 2
+        5.0
+    else
+        0.0
+
+// A heuristic that believes node 1 is far away, which is inadmissible.
+fn far_heuristic(node: Int) -> Float
+    if node == 1
+        100.0
+    else
+        0.0
+
+// 0 above 1 and 2, which are above 3.
+fn layered_dag() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// The graph the inadmissible heuristic is caught on: the true cost to
+// node 3 is two, by way of node 1, and node 2 is settled first.
+fn heuristic_trap() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 2, 3.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+@test
+fn test_a_long_cycle_walks_each_node_once_and_terminates() [io]
+    let g = ring(200)
+
+    test.case("breadth-first reaches all 200 and stops")
+    match grwalk.bfs_order(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 200)
+        Err(_)    => test.assert(false)
+
+    test.case("depth-first in both orders terminates too")
+    match grwalk.dfs_preorder(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 200)
+        Err(_)    => test.assert(false)
+    match grwalk.dfs_postorder(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 200)
+        Err(_)    => test.assert(false)
+
+    test.case("the distance to the last node is the 199 edges between them")
+    match grwalk.bfs_distances(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(ds) => test.assert(ds[199] == 199)
+        Err(_) => test.assert(false)
+
+    test.case("every node can reach every other, and it is one piece")
+    match grwalk.is_reachable(g, 0, 199, GrOutgoing, grwalk.all_nodes)
+        Ok(b)  => test.assert(b)
+        Err(_) => test.assert(false)
+    test.assert(grwalk.is_connected(g))
+    test.assert(grwalk.is_strongly_connected(g))
+    test.assert(list.len(grwalk.strongly_connected(g)) == 1)
+
+    test.case("and the sort of a cyclic graph is refused with the whole cycle")
+    match grwalk.topological_order(g)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(list.len(grfault.cycle_of(f)) == 200)
+
+@test
+fn test_a_node_no_start_can_reach_is_left_out_of_the_walk() [io]
+    let g = chain_and_island()
+
+    test.case("the walk from 0 reaches the chain and not the island")
+    match grwalk.bfs_order(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 3)
+        Err(_)    => test.assert(false)
+    match grwalk.dfs_preorder(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 3)
+        Err(_)    => test.assert(false)
+
+    test.case("and unreached is -1, not an optional")
+    match grwalk.bfs_distances(g, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(ds) =>
+            test.assert(ds[3] == 0 - 1)
+            test.assert(ds[2] == 2)
+        Err(_) => test.assert(false)
+    match grwalk.is_reachable(g, 0, 3, GrOutgoing, grwalk.all_nodes)
+        Ok(b)  => test.assert(not b)
+        Err(_) => test.assert(false)
+
+    test.case("a walk FROM the island is that node alone")
+    match grwalk.bfs_order(g, 3, GrOutgoing, grwalk.all_nodes)
+        Ok(order) =>
+            test.assert(list.len(order) == 1)
+            test.assert(order[0] == 3)
+        Err(_)    => test.assert(false)
+
+    test.case("two starts and the island is one walk, each node once")
+    match grwalk.bfs_order_from(g, [0, 3, 0], GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 4)
+        Err(_)    => test.assert(false)
+
+    test.case("the frontier form dedupes its starts and guards a node outside the graph")
+    match grwalk.bfs_start(g, [0, 2, 0])
+        Err(_) => test.assert(false)
+        Ok(f)  =>
+            test.assert(list.len(f.nodes) == 2)
+            test.assert(grwalk.frontier_reached(f, 0))
+            test.assert(not grwalk.frontier_reached(f, 99))
+            match grwalk.bfs_step(g, f, GrOutgoing, grwalk.all_nodes)
+                Ok(n)  => test.assert(list.len(n.nodes) == 1)
+                Err(_) => test.assert(false)
+
+    test.case("a start that is not in the graph is named")
+    match grwalk.bfs_start(g, [9])
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchNode(index, count) =>
+                    test.assert(index == 9)
+                    test.assert(count == 4)
+                _                          => test.assert(false)
+
+    test.case("the components still count the island, because a component ignores direction")
+    test.assert(grwalk.component_count(g) == 2)
+    test.assert(not grwalk.is_connected(g))
+    let ids = grwalk.components(g)
+    test.assert(ids[3] != ids[0])
+    let parts = grwalk.component_nodes(g)
+    test.assert(list.len(parts) == 2)
+    test.assert(list.len(parts[1]) == 1)
+    test.assert(parts[1][0] == 3)
+
+    test.case("and a graph in two pieces is still two-colourable")
+    test.assert(list.len(grwalk.two_colouring(g)) == 4)
+
+@test
+fn test_the_kind_decides_what_reachability_degree_and_adjacency_mean() [io]
+    let d = pair_directed()
+    let u = pair_undirected()
+
+    test.case("the type says which it is")
+    test.assert(grbuild.is_directed(d))
+    test.assert(not grbuild.is_directed(u))
+
+    test.case("the same edges reach one way and not the other")
+    match grwalk.is_reachable(d, 1, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(b)  => test.assert(not b)
+        Err(_) => test.assert(false)
+    match grwalk.is_reachable(u, 1, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(b)  => test.assert(b)
+        Err(_) => test.assert(false)
+
+    test.case("so the directed walk from 1 is one node, and the graph is still one piece")
+    match grwalk.bfs_order(d, 1, GrOutgoing, grwalk.all_nodes)
+        Ok(o)  => test.assert(list.len(o) == 1)
+        Err(_) => test.assert(false)
+    test.assert(grwalk.is_connected(d))
+
+    test.case("a node's degree is two numbers directed and one undirected")
+    match grbuild.degree(d, 0, GrOutgoing)
+        Ok(n)  => test.assert(n == 1)
+        Err(_) => test.assert(false)
+    match grbuild.degree(d, 0, GrIncoming)
+        Ok(n)  => test.assert(n == 1)
+        Err(_) => test.assert(false)
+    match grbuild.degree(u, 0, GrOutgoing)
+        Ok(n)  => test.assert(n == 2)
+        Err(_) => test.assert(false)
+
+    test.case("against the direction is the same row on an undirected graph")
+    match grbuild.edges_of(u, 0, GrIncoming)
+        Ok(es) => test.assert(list.len(es) == 2)
+        Err(_) => test.assert(false)
+
+    test.case("and undirected_neighbors is the answer that ignores direction")
+    match grbuild.neighbors(d, 0, GrOutgoing)
+        Ok(ns) =>
+            test.assert(list.len(ns) == 1)
+            test.assert(not list.contains(ns, 2))
+        Err(_) => test.assert(false)
+    match grbuild.neighbors(u, 0, GrOutgoing)
+        Ok(ns) =>
+            test.assert(list.len(ns) == 2)
+            test.assert(list.contains(ns, 2))
+        Err(_) => test.assert(false)
+
+    test.case("to_csr reads the one list or the other")
+    let out = grbuild.to_csr(d, GrOutgoing)
+    let inc = grbuild.to_csr(d, GrIncoming)
+    test.assert(out.1[0] == 1)
+    test.assert(out.1[1] == 0)
+    test.assert(inc.1[0] == 1)
+    test.assert(inc.1[1] == 1)
+
+@test
+fn test_a_self_loop_is_one_edge_and_counts_twice_undirected() [io]
+    var d: GrGraph<Str, Float> = grbuild.directed()
+    d = grbuild.add_node(d, "a").0
+    d = match grbuild.add_edge(d, 0, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => d
+    var u: GrGraph<Str, Float> = grbuild.undirected()
+    u = grbuild.add_node(u, "a").0
+    u = match grbuild.add_edge(u, 0, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => u
+
+    test.case("it is one edge, and an edge joins the node to itself")
+    test.assert(grbuild.edge_count(d) == 1)
+    test.assert(grbuild.edge_count(u) == 1)
+    test.assert(grbuild.has_edge(d, 0, 0))
+    match grbuild.edges_between(u, 0, 0)
+        Ok(es) => test.assert(list.len(es) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("its neighbour is the node itself, once directed")
+    match grbuild.neighbors(d, 0, GrOutgoing)
+        Ok(ns) => test.assert(list.len(ns) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("and TWICE undirected, which is the degree convention")
+    match grbuild.neighbors(u, 0, GrOutgoing)
+        Ok(ns) => test.assert(list.len(ns) == 2)
+        Err(_) => test.assert(false)
+    match grbuild.degree(u, 0, GrOutgoing)
+        Ok(n)  => test.assert(n == 2)
+        Err(_) => test.assert(false)
+
+    test.case("a self-loop is a cycle that closes on one node")
+    test.assert(grwalk.has_cycle(d))
+    test.assert(grwalk.has_cycle(u))
+    test.assert(list.len(grwalk.find_cycle(d)) == 1)
+    test.assert(grwalk.find_cycle(d)[0] == 0)
+    test.assert(grfault.cycle_text(GrCyclic([0]), ["a"]) == "a -> a")
+
+    test.case("so the sort of it is refused and the two-colouring is empty")
+    match grwalk.topological_order(d)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(list.len(grfault.cycle_of(f)) == 1)
+            test.assert(grfault.is_about_the_graph(f))
+    test.assert(list.len(grwalk.two_colouring(u)) == 0)
+
+    test.case("and drawing it names one point twice, not an edge out of nowhere")
+    let ps = [geompoint.ptf(3.0, 4.0)]
+    match grlay.edge_points(d, ps, 0)
+        Err(_)   => test.assert(false)
+        Ok(ends) =>
+            test.assert(geompoint.near(ends.0, geompoint.ptf(3.0, 4.0), 0.001))
+            test.assert(geompoint.near(ends.1, geompoint.ptf(3.0, 4.0), 0.001))
+
+    test.case("check_graph agrees a self-loop is not a contradiction")
+    test.assert(list.len(grbuild.check_graph(u)) == 0)
+
+@test
+fn test_a_duplicate_edge_is_a_second_edge_with_its_own_index() [io]
+    var d: GrGraph<Str, Float> = grbuild.directed()
+    d = grbuild.add_node(d, "a").0
+    d = grbuild.add_node(d, "b").0
+    d = match grbuild.add_edge(d, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => d
+    d = match grbuild.add_edge(d, 0, 1, 5.0)
+        Ok(r)  => r.0
+        Err(_) => d
+
+    test.case("two edges, two indices, and has_edge says only that some edge joins them")
+    test.assert(grbuild.edge_count(d) == 2)
+    test.assert(grbuild.has_edge(d, 0, 1))
+    match grbuild.edges_between(d, 0, 1)
+        Ok(es) =>
+            test.assert(list.len(es) == 2)
+            test.assert(es[0] == 0)
+            test.assert(es[1] == 1)
+        Err(_) => test.assert(false)
+
+    test.case("neighbors lists the target twice, because it is two edges")
+    match grbuild.neighbors(d, 0, GrOutgoing)
+        Ok(ns) =>
+            test.assert(list.len(ns) == 2)
+            test.assert(ns[0] == 1)
+            test.assert(ns[1] == 1)
+        Err(_) => test.assert(false)
+
+    test.case("the searches take the cheaper of the two arcs")
+    match grpath.dijkstra(d, 0, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(ds) =>
+            test.assert(grpath.cost_to(ds, 1) == 1.0)
+            match grpath.path_to(ds, 1)
+                Ok(p)  => test.assert(p.edges[0] == 0)
+                Err(_) => test.assert(false)
+    match grpath.all_pairs(d, GrOutgoing, edge_cost, 10)
+        Err(_) => test.assert(false)
+        Ok(m)  => test.assert(m[1] == 1.0)
+
+    test.case("two parallel arcs are not a cycle when they only point one way")
+    test.assert(not grwalk.has_cycle(d))
+
+    test.case("and removing one leaves the other, with its own index")
+    match grbuild.remove_edge(d, 0)
+        Ok(r)  =>
+            let after: GrGraph<Str, Float> = r.graph
+            test.assert(grbuild.edge_count(after) == 1)
+            test.assert(grbuild.has_edge(after, 0, 1))
+        Err(_) => test.assert(false)
+
+    test.case("undirected, the second copy closes a two-node cycle")
+    var u: GrGraph<Str, Float> = grbuild.undirected()
+    u = grbuild.add_node(u, "a").0
+    u = grbuild.add_node(u, "b").0
+    u = match grbuild.add_edge(u, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => u
+    u = match grbuild.add_edge(u, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => u
+    test.assert(grbuild.edge_count(u) == 2)
+    test.assert(grwalk.has_cycle(u))
+    test.assert(list.len(grwalk.find_cycle(u)) == 2)
+    test.assert(list.len(grwalk.two_colouring(u)) == 2)
+
+@test
+fn test_directedness_is_a_shape_the_algorithms_read_and_refuse() [io]
+    let d = pair_directed()
+    let u = pair_undirected()
+
+    test.case("a topological order needs a directed graph, and says which it wanted")
+    match grwalk.topological_order(u)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(grfault.is_about_the_graph(f))
+            test.assert(str.len(f.message()) > 0)
+            match f
+                GrWrongDirectedness(wanted) => test.assert(wanted)
+                _                           => test.assert(false)
+
+    test.case("so does the layering the layered layout is drawn from")
+    match grwalk.layers(u)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrWrongDirectedness(wanted) => test.assert(wanted)
+                _                           => test.assert(false)
+
+    test.case("the directed pair sorts 2, then 0, then 1")
+    match grwalk.topological_order(d)
+        Err(_) => test.assert(false)
+        Ok(o)  =>
+            test.assert(list.len(o) == 3)
+            test.assert(o[0] == 2)
+            test.assert(o[1] == 0)
+            test.assert(o[2] == 1)
+
+    test.case("a spanning FOREST needs an undirected one")
+    match grpath.minimum_spanning_forest(d, edge_cost)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrWrongDirectedness(wanted) => test.assert(not wanted)
+                _                           => test.assert(false)
+
+    test.case("and on the undirected pair it spans all three nodes with both edges")
+    match grpath.minimum_spanning_forest(u, edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(list.len(es) == 2)
+            match grpath.spanning_cost(u, es, edge_cost)
+                Ok(c)  => test.assert(c == 2.0)
+                Err(_) => test.assert(false)
+
+@test
+fn test_an_odd_cycle_has_no_two_colouring_and_an_even_one_does() [io]
+    var t: GrGraph<Str, Float> = grbuild.undirected()
+    t = grbuild.add_node(t, "a").0
+    t = grbuild.add_node(t, "b").0
+    t = grbuild.add_node(t, "c").0
+    t = match grbuild.add_edge(t, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => t
+    t = match grbuild.add_edge(t, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => t
+    t = match grbuild.add_edge(t, 2, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => t
+
+    test.case("a triangle has a cycle and no colouring")
+    test.assert(grwalk.has_cycle(t))
+    test.assert(list.len(grwalk.two_colouring(t)) == 0)
+
+    test.case("a square is two and two")
+    var s: GrGraph<Str, Float> = grbuild.undirected()
+    s = grbuild.add_node(s, "a").0
+    s = grbuild.add_node(s, "b").0
+    s = grbuild.add_node(s, "c").0
+    s = grbuild.add_node(s, "d").0
+    s = match grbuild.add_edge(s, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => s
+    s = match grbuild.add_edge(s, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => s
+    s = match grbuild.add_edge(s, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => s
+    s = match grbuild.add_edge(s, 3, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => s
+    let colour = grwalk.two_colouring(s)
+    test.assert(list.len(colour) == 4)
+    test.assert(colour[0] != colour[1])
+    test.assert(colour[0] == colour[2])
+    test.assert(colour[1] == colour[3])
+
+    test.case("and a hole comes back with no colour at all")
+    match grbuild.remove_node_stable(s, 1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let holed: GrGraph<Str, Float> = h
+            let c = grwalk.two_colouring(holed)
+            test.assert(list.len(c) == 4)
+            test.assert(c[1] == 0 - 1)
+
+@test
+fn test_the_three_searches_agree_on_one_graph() [io]
+    let g = line_graph()
+    let ps = line_positions()
+
+    test.case("the straight line between two positions is the heuristic it looks like")
+    test.assert(grpath.straight_line(ps, 0, 2) == 5.0)
+    test.assert(grpath.straight_line(ps, 2, 0) == 5.0)
+    test.assert(grpath.straight_line(ps, 7, 0) == 0.0)
+
+    test.case("and it is consistent over every edge of this graph")
+    test.assert(list.len(grpath.heuristic_is_consistent(g, edge_cost, line_heuristic)) == 0)
+
+    test.case("Dijkstra settles the whole graph: node 2 costs five")
+    match grpath.dijkstra(g, 0, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(ds) =>
+            test.assert(grpath.cost_to(ds, 2) == 5.0)
+            test.assert(grpath.was_reached(ds, 2))
+            test.assert(grpath.was_reached(ds, 0))
+            test.assert(not grpath.was_reached(ds, 99))
+
+    test.case("shortest_path answers the same cost and the direct edge")
+    match grpath.shortest_path(g, 0, 2, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert(p.cost == 5.0)
+            test.assert(list.len(p.nodes) == 2)
+            test.assert(p.nodes[0] == 0)
+            test.assert(p.nodes[1] == 2)
+            test.assert(list.len(p.edges) == 1)
+
+    test.case("A* with the zero heuristic IS Dijkstra, and with the line it is still five")
+    match grpath.a_star(g, 0, 2, GrOutgoing, edge_cost, grpath.zero_heuristic,
+                        grwalk.all_nodes)
+        Ok(p)  => test.assert(p.cost == 5.0)
+        Err(_) => test.assert(false)
+    match grpath.a_star(g, 0, 2, GrOutgoing, edge_cost, line_heuristic,
+                        grwalk.all_nodes)
+        Ok(p)  => test.assert(p.cost == 5.0)
+        Err(_) => test.assert(false)
+
+    test.case("all_pairs rows are one Dijkstra per start, an undirected edge both ways")
+    match grpath.all_pairs(g, GrOutgoing, edge_cost, 10)
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            test.assert(m[1] == 2.0)
+            test.assert(m[3] == 2.0)
+            test.assert(m[2] == 5.0)
+            test.assert(m[6] == 5.0)
+            test.assert(m[5] == 3.0)
+            match grpath.dijkstra(g, 1, GrOutgoing, edge_cost, grwalk.all_nodes)
+                Err(_) => test.assert(false)
+                Ok(ds) =>
+                    test.assert(m[3] == grpath.cost_to(ds, 0))
+                    test.assert(m[5] == grpath.cost_to(ds, 2))
+                    test.assert(m[4] == 0.0)
+
+    test.case("on a directed graph the incoming table is the transpose, and an absent pair is unreached")
+    let d = pair_directed()
+    match grpath.all_pairs(d, GrOutgoing, edge_cost, 10)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            match grpath.all_pairs(d, GrIncoming, edge_cost, 10)
+                Err(_)  => test.assert(false)
+                Ok(inc) =>
+                    test.assert(out[1] == 1.0)
+                    test.assert(out[6] == 1.0)
+                    test.assert(inc[3] == 1.0)
+                    test.assert(inc[2] == 1.0)
+                    match grpath.dijkstra(d, 1, GrOutgoing, edge_cost, grwalk.all_nodes)
+                        Err(_) => test.assert(false)
+                        Ok(ds) => test.assert(out[3] == grpath.cost_to(ds, 0))
+
+    test.case("with every edge costing one, Dijkstra is the breadth-first distance in floats")
+    match grpath.dijkstra(g, 0, GrOutgoing, unit, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(ds) =>
+            match grwalk.bfs_distances(g, 0, GrOutgoing, grwalk.all_nodes)
+                Err(_) => test.assert(false)
+                Ok(bs) =>
+                    test.assert(grpath.cost_to(ds, 1) == (bs[1] as Float))
+                    test.assert(grpath.cost_to(ds, 2) == (bs[2] as Float))
+
+    test.case("an unreached goal is an empty path and an index outside the search is a fault")
+    let island = chain_and_island()
+    match grpath.dijkstra(island, 3, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(ds) =>
+            match grpath.path_to(ds, 0)
+                Ok(p)  =>
+                    test.assert(list.len(p.nodes) == 0)
+                    test.assert(not grpath.was_reached(ds, 0))
+                Err(_) => test.assert(false)
+            match grpath.path_to(ds, 99)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    match f
+                        GrNoSuchNode(index, _) => test.assert(index == 99)
+                        _                      => test.assert(false)
+
+@test
+fn test_a_heuristic_that_overestimates_is_refused_with_both_numbers() [io]
+    let g = heuristic_trap()
+
+    test.case("the cheap route to node 3 costs two")
+    match grpath.a_star(g, 0, 3, GrOutgoing, edge_cost, grpath.zero_heuristic,
+                        grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(p)  => test.assert(p.cost == 2.0)
+
+    test.case("the up-front check names every edge the heuristic cannot bound")
+    let bad = grpath.heuristic_is_consistent(g, edge_cost, far_heuristic)
+    test.assert(list.len(bad) == 2)
+    test.assert(bad[0] == 2)
+
+    test.case("and the search catches it when a settled node is relaxed again")
+    match grpath.a_star(g, 0, 3, GrOutgoing, edge_cost, far_heuristic,
+                        grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(not grfault.is_about_the_graph(f))
+            match f
+                GrHeuristicInadmissible(node, estimate, actual) =>
+                    test.assert(node == 2)
+                    test.assert(estimate == 3.0)
+                    test.assert(actual == 2.0)
+                _                                               => test.assert(false)
+
+@test
+fn test_a_negative_cost_is_refused_where_the_search_meets_it() [io]
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 1, 0.0 - 3.0)
+        Ok(r)  => r.0
+        Err(_) => g
+
+    test.case("Dijkstra refuses the edge it meets, and names it and its cost")
+    match grpath.dijkstra(g, 0, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(grfault.is_about_the_graph(f))
+            match f
+                GrNegativeWeight(edge, weight) =>
+                    test.assert(edge == 2)
+                    test.assert(weight == 0.0 - 3.0)
+                _                              => test.assert(false)
+
+    test.case("so does a point-to-point query, rather than answering a negative path")
+    match grpath.shortest_path(g, 0, 1, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and all_pairs refuses it up front, over the whole edge list")
+    match grpath.all_pairs(g, GrOutgoing, edge_cost, 10)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNegativeWeight(edge, _) => test.assert(edge == 2)
+                _                         => test.assert(false)
+
+    test.case("a cost of exactly zero is not negative, and is taken")
+    var z: GrGraph<Str, Float> = grbuild.directed()
+    z = grbuild.add_node(z, "a").0
+    z = grbuild.add_node(z, "b").0
+    z = match grbuild.add_edge(z, 0, 1, 0.0)
+        Ok(r)  => r.0
+        Err(_) => z
+    match grpath.dijkstra(z, 0, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(ds) => test.assert(grpath.cost_to(ds, 1) == 0.0)
+
+@test
+fn test_a_spanning_forest_takes_equal_costs_in_ascending_index_order() [io]
+    let s = square()
+
+    test.case("the square is spanned by three sides and skips the diagonal")
+    match grpath.minimum_spanning_forest(s, edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(list.len(es) == 3)
+            test.assert(es[0] == 0)
+            test.assert(es[1] == 1)
+            test.assert(es[2] == 2)
+            match grpath.spanning_cost(s, es, edge_cost)
+                Ok(c)  => test.assert(c == 3.0)
+                Err(_) => test.assert(false)
+
+    test.case("with two equal edges between one pair, the lower index is the one taken")
+    var p: GrGraph<Str, Float> = grbuild.undirected()
+    p = grbuild.add_node(p, "a").0
+    p = grbuild.add_node(p, "b").0
+    p = match grbuild.add_edge(p, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => p
+    p = match grbuild.add_edge(p, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => p
+    match grpath.minimum_spanning_forest(p, edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(list.len(es) == 1)
+            test.assert(es[0] == 0)
+
+    test.case("a forest over three pieces has one edge per two nodes")
+    var f: GrGraph<Str, Float> = grbuild.undirected()
+    f = grbuild.add_node(f, "a").0
+    f = grbuild.add_node(f, "b").0
+    f = grbuild.add_node(f, "c").0
+    f = grbuild.add_node(f, "d").0
+    f = match grbuild.add_edge(f, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => f
+    match grpath.minimum_spanning_forest(f, edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(grwalk.component_count(f) == 3)
+            test.assert(list.len(es) == grbuild.node_count(f) - grwalk.component_count(f))
+
+    test.case("and an edge index that is not there is refused by the cost")
+    match grpath.spanning_cost(s, [99], edge_cost)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchEdge(index, _) => test.assert(index == 99)
+                _                      => test.assert(false)
+
+@test
+fn test_a_spanning_tree_from_a_start_is_breadth_first_and_skips_a_hole() [io]
+    let s = square()
+
+    test.case("three nodes reached is three edges, one per node after the start")
+    match grpath.spanning_tree_from(s, 0, GrOutgoing, grwalk.all_nodes)
+        Err(_) => test.assert(false)
+        Ok(es) => test.assert(list.len(es) == 3)
+
+    test.case("a filter that admits nothing spans nothing")
+    match grpath.spanning_tree_from(s, 0, GrOutgoing, grwalk.no_nodes)
+        Err(_) => test.assert(false)
+        Ok(es) => test.assert(list.len(es) == 0)
+
+    test.case("a start that is not in the graph is refused")
+    match grpath.spanning_tree_from(s, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a hole is a node the tree does not have to reach")
+    match grbuild.remove_node_stable(s, 1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let holed: GrGraph<Str, Float> = h
+            match grpath.spanning_tree_from(holed, 0, GrOutgoing, grwalk.all_nodes)
+                Err(_) => test.assert(false)
+                Ok(es) =>
+                    test.assert(list.len(grbuild.live_nodes(holed)) == 3)
+                    test.assert(list.len(es) == list.len(grbuild.live_nodes(holed)) - 1)
+
+@test
+fn test_a_force_directed_layout_inside_a_box_never_leaves_it() [io]
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    let box = geomrect.of_xywh(0.0, 0.0, 100.0, 100.0)
+    let p = grlay.force_params_for(box, 4)
+    let seed = grlay.seed_from_hash(4, box)
+
+    test.case("the parameters clamp to the box they were scaled to")
+    test.assert(p.clamp_to_bounds)
+
+    test.case("so every point is inside it after the run")
+    match grlay.force_directed(g, seed, p)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 4)
+            var inside = true
+            for q in ps
+                if q.x < box.min.x or q.x > box.max.x
+                    inside = false
+                if q.y < box.min.y or q.y > box.max.y
+                    inside = false
+            test.assert(inside)
+
+@test
+fn test_a_force_step_refuses_parameters_that_cannot_produce_a_layout() [io]
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    let box = geomrect.of_xywh(0.0, 0.0, 100.0, 100.0)
+    let seed = grlay.seed_from_hash(2, box)
+    let base = grlay.default_force_params()
+    let no_length = GrForceParams { repulsion: base.repulsion, attraction: base.attraction,
+                                    ideal_length: 0.0,
+                                    initial_temperature: base.initial_temperature,
+                                    steps: base.steps, clamp_to_bounds: false,
+                                    bounds: geomrect.empty() }
+    let no_repulsion = GrForceParams { repulsion: 0.0 - 1.0, attraction: base.attraction,
+                                       ideal_length: base.ideal_length,
+                                       initial_temperature: base.initial_temperature,
+                                       steps: base.steps, clamp_to_bounds: false,
+                                       bounds: geomrect.empty() }
+    let no_attraction = GrForceParams { repulsion: base.repulsion, attraction: 0.0 - 1.0,
+                                        ideal_length: base.ideal_length,
+                                        initial_temperature: base.initial_temperature,
+                                        steps: base.steps, clamp_to_bounds: false,
+                                        bounds: geomrect.empty() }
+    let cold = GrForceParams { repulsion: base.repulsion, attraction: base.attraction,
+                               ideal_length: base.ideal_length,
+                               initial_temperature: 0.0 - 1.0,
+                               steps: base.steps, clamp_to_bounds: false,
+                               bounds: geomrect.empty() }
+    let no_steps = GrForceParams { repulsion: base.repulsion, attraction: base.attraction,
+                                   ideal_length: base.ideal_length,
+                                   initial_temperature: base.initial_temperature,
+                                   steps: 0, clamp_to_bounds: false,
+                                   bounds: geomrect.empty() }
+    let no_box = GrForceParams { repulsion: base.repulsion, attraction: base.attraction,
+                                 ideal_length: base.ideal_length,
+                                 initial_temperature: base.initial_temperature,
+                                 steps: base.steps, clamp_to_bounds: true,
+                                 bounds: geomrect.empty() }
+
+    test.case("the first thing wrong is named, one parameter at a time")
+    match grlay.force_step(g, seed, no_length, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, value) =>
+                    test.assert(what == "ideal_length")
+                    test.assert(value == 0.0)
+                _                                 => test.assert(false)
+    match grlay.force_step(g, seed, no_repulsion, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "repulsion")
+                _                             => test.assert(false)
+    match grlay.force_step(g, seed, no_attraction, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "attraction")
+                _                             => test.assert(false)
+    match grlay.force_step(g, seed, cold, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "initial_temperature")
+                _                             => test.assert(false)
+    match grlay.force_step(g, seed, no_steps, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "steps")
+                _                             => test.assert(false)
+    match grlay.force_step(g, seed, no_box, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "bounds")
+                _                             => test.assert(false)
+
+    test.case("a negative step index is refused, and a step at the end moves nothing")
+    match grlay.force_step(g, seed, base, 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "step")
+                _                             => test.assert(false)
+    match grlay.force_step(g, seed, base, base.steps)
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            test.assert(one.displacement == 0.0)
+            test.assert(grlay.total_displacement(one.positions, seed) == 0.0)
+            test.assert(one.step == base.steps + 1)
+
+    test.case("a seed shorter than the graph names the first node it cannot place")
+    let short = grlay.seed_from_hash(1, box)
+    match grlay.force_step(g, short, base, 0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchNode(index, count) =>
+                    test.assert(index == 1)
+                    test.assert(count == 1)
+                _                          => test.assert(false)
+    match grlay.force_directed(g, short, base)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_layered_layout_stacks_the_layers_and_interpolates_axes() [io]
+    let g = layered_dag()
+    let box = geomrect.of_xywh(0.0, 0.0, 100.0, 100.0)
+
+    test.case("the layers are the levels a build scheduler would run in")
+    match grwalk.layers(g)
+        Err(_)     => test.assert(false)
+        Ok(levels) =>
+            test.assert(list.len(levels) == 3)
+            test.assert(levels[0][0] == 0)
+            test.assert(list.len(levels[1]) == 2)
+            test.assert(list.len(levels[2]) == 1)
+            test.assert(levels[2][0] == 3)
+
+    test.case("vertical layers advance down y, horizontal ones across x")
+    match grlay.layered(g, box, true)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 4)
+            test.assert(ps[0].y < ps[1].y)
+            test.assert(ps[1].y < ps[3].y)
+    match grlay.layered(g, box, false)
+        Err(_) => test.assert(false)
+        Ok(ps) =>
+            test.assert(list.len(ps) == 4)
+            test.assert(ps[0].x < ps[1].x)
+            test.assert(ps[1].x < ps[3].x)
+
+    test.case("a box with no area and a graph with no nodes are both refused")
+    match grlay.layered(g, geomrect.empty(), true)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "bounds")
+                _                             => test.assert(false)
+    let empty: GrGraph<Str, Float> = grbuild.directed()
+    match grlay.layered(empty, box, true)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("interpolating between the two forms clamps at the ends and is between them")
+    match grlay.layered(g, box, true)
+        Err(_) => test.assert(false)
+        Ok(v)  =>
+            match grlay.layered(g, box, false)
+                Err(_) => test.assert(false)
+                Ok(hf) =>
+                    let at0 = grlay.interpolate(v, hf, 0.0)
+                    let at1 = grlay.interpolate(v, hf, 1.0)
+                    test.assert(grlay.total_displacement(at0, v) == 0.0)
+                    test.assert(grlay.total_displacement(at1, hf) == 0.0)
+                    test.assert(grlay.total_displacement(at0, at1) > 0.0)
+
+    test.case("a negative sweep count and a node that is not there are both refused")
+    match grlay.reduce_crossings(g, [[0], [1, 2], [3]], 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "sweeps")
+                _                             => test.assert(false)
+    match grbuild.remove_node_stable(g, 1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let holed: GrGraph<Str, Float> = h
+            match grlay.reduce_crossings(holed, [[0], [1], [3]], 2)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    match f
+                        GrNoSuchNode(index, _) => test.assert(index == 1)
+                        _                      => test.assert(false)
+
+@test
+fn test_fit_to_leaves_a_degenerate_layout_and_a_circular_radius_alone() [io]
+    let box = geomrect.of_xywh(0.0, 0.0, 50.0, 50.0)
+    let one = [geompoint.ptf(10.0, 10.0)]
+    let flat = [geompoint.ptf(0.0, 0.0), geompoint.ptf(100.0, 0.0)]
+    let wide = [geompoint.ptf(0.0, 0.0), geompoint.ptf(100.0, 100.0)]
+
+    test.case("a layout of one node has no extent to fit, so it comes back as it was")
+    test.assert(grlay.total_displacement(grlay.fit_to(one, box, 0.0), one) == 0.0)
+
+    test.case("and a FLAT one encloses nothing either — no scale, no divide by zero")
+    test.assert(grlay.total_displacement(grlay.fit_to(flat, box, 0.0), flat) == 0.0)
+
+    test.case("and a margin that eats the box leaves the points alone rather than dividing by zero")
+    test.assert(grlay.total_displacement(
+        grlay.fit_to(wide, geomrect.of_xywh(0.0, 0.0, 4.0, 4.0), 5.0), wide) == 0.0)
+
+    test.case("a hundred-across layout fits into fifty across, with the shape preserved")
+    let fitted = grlay.fit_to(wide, box, 0.0)
+    let b = grlay.layout_bounds(fitted)
+    test.assert(geomrect.width(b) <= 50.0)
+    test.assert(geomrect.width(b) > 0.0)
+    test.assert(geomrect.width(b) == geomrect.height(b))
+
+    test.case("edge_points of an edge whose endpoints are not both placed names the one that is not")
+    let g = line_graph()
+    let ps = [geompoint.ptf(0.0, 0.0), geompoint.ptf(1.0, 0.0)]
+    match grlay.edge_points(g, ps, 1)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchNode(index, count) =>
+                    test.assert(index == 2)
+                    test.assert(count == 2)
+                _                          => test.assert(false)
+
+    test.case("and an edge index that is not there is refused by the lookup")
+    let full = [geompoint.ptf(0.0, 0.0), geompoint.ptf(1.0, 0.0), geompoint.ptf(2.0, 0.0)]
+    match grlay.edge_points(g, full, 9)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchEdge(index, _) => test.assert(index == 9)
+                _                      => test.assert(false)
+
+    test.case("a circular layout of a graph with nodes refuses a radius of zero")
+    match grlay.circular(g, geompoint.ptf(0.0, 0.0), 0.0)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "radius")
+                _                             => test.assert(false)
+
+    test.case("and a box with no area is not a box to ring components in")
+    match grlay.circular_by_component(g, geomrect.empty())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "bounds")
+                _                             => test.assert(false)
+
+@test
+fn test_the_writer_refuses_positions_it_cannot_produce_and_labels_it_cannot_quote() [io]
+    let g = pair_directed()
+    let want = grdot.dot_bound(g, ["a", "b", "c"], [], grdot.debug_options())
+    let with_pos = GrDotOptions { name: "G", graph_attrs: [], node_attrs: [], edge_attrs: [],
+                                  show_indices: false, use_positions: true }
+
+    test.case("write_graph has no layout and refuses to pretend")
+    var dst = bytes.cursor_le(bytes.zeros(want))
+    match grdot.write_graph(g, ["a", "b", "c"], [], with_pos, var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadLayoutParameter(what, _) => test.assert(what == "use_positions")
+                _                             => test.assert(false)
+
+    test.case("so does the cluster writer")
+    var dst2 = bytes.cursor_le(bytes.zeros(want))
+    match grdot.write_clusters(g, [[0, 1]], [], ["a", "b", "c"], [], with_pos, var dst2)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a label with a control byte is refused before anything is written")
+    let bad = str.from_byte(7)
+    test.assert(list.len(grdot.bad_labels([bad, "ok"])) == 1)
+    match grdot.escape_label(bad)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrBadIdentifier(text) => test.assert(text == bad)
+                _                     => test.assert(false)
+    var write_dst = bytes.cursor_le(bytes.zeros(want))
+    match grdot.write_graph(g, [bad], [], grdot.debug_options(), var write_dst)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(write_dst.pos() == 0)
+
+    test.case("a good write answers the bytes it wrote and advances the cursor by them")
+    var ok = bytes.cursor_le(bytes.zeros(want))
+    match grdot.write_graph(g, ["a", "b", "c"], [], grdot.debug_options(), var ok)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            test.assert(n > 0)
+            test.assert(n <= want)
+            test.assert(ok.pos() == n)
+            test.assert(ok.remaining() == want - n)
+
+    test.case("a short position list writes the nodes it covers and no pos for the rest")
+    let short = [geompoint.ptf(1.0, 2.0)]
+    var laid = bytes.cursor_le(bytes.zeros(want * 2))
+    match grdot.write_graph_with_layout(g, short, ["a", "b", "c"], [],
+                                        grdot.debug_options(), var laid)
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n > 0)
+
+    test.case("an identifier is bare only when DOT's own grammar says so")
+    test.assert(grdot.is_bare_identifier("node_a"))
+    test.assert(grdot.is_bare_identifier("42"))
+    test.assert(not grdot.is_bare_identifier("42a"))
+    test.assert(not grdot.is_bare_identifier(""))
+    test.assert(not grdot.is_bare_identifier("two words"))
+
+    test.case("attributes are counted into the bound and written into the header")
+    let attrs = ["rankdir=LR"]
+    let shapes = ["shape=box"]
+    let colours = ["color=red"]
+    let dressed = GrDotOptions { name: "deps", graph_attrs: attrs, node_attrs: shapes,
+                                 edge_attrs: colours, show_indices: false,
+                                 use_positions: false }
+    let dressed_want = grdot.dot_bound(g, ["a", "b", "c"], ["one"], dressed)
+    test.assert(dressed_want > want)
+    var dressed_dst = bytes.cursor_le(bytes.zeros(dressed_want))
+    match grdot.write_graph(g, ["a", "b", "c"], ["one"], dressed, var dressed_dst)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            test.assert(n > 0)
+            test.assert(n <= dressed_want)
+
+@test
+fn test_the_cluster_writer_writes_the_nodes_no_cluster_claimed() [io]
+    let g = pair_undirected()
+    let o = grdot.debug_options()
+    let want = grdot.dot_bound(g, [], [], o)
+
+    test.case("a cluster over part of the graph still writes the rest")
+    var buf = bytes.cursor_le(bytes.zeros(want * 2))
+    match grdot.write_clusters(g, [[0, 1]], ["left"], [], [], o, var buf)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            test.assert(n > 0)
+            test.assert(buf.pos() == n)
+
+    test.case("a cluster over every node writes the same graph, in blocks")
+    var all = bytes.cursor_le(bytes.zeros(want * 2))
+    match grdot.write_clusters(g, [[0, 1], [2]], ["left", "right"], [], [], o, var all)
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n > 0)
+
+    test.case("a cluster naming a hole is stepped over, byte for byte like the one omitting it")
+    match grbuild.remove_node_stable(g, 1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let holed: GrGraph<Str, Float> = h
+            let holed_want = grdot.dot_bound(holed, [], [], o)
+            var with_dead = bytes.cursor_le(bytes.zeros(holed_want * 2))
+            var without = bytes.cursor_le(bytes.zeros(holed_want * 2))
+            match grdot.write_clusters(holed, [[0, 1]], [], [], [], o, var with_dead)
+                Err(_)  => test.assert(false)
+                Ok(one) =>
+                    match grdot.write_clusters(holed, [[0]], [], [], [], o, var without)
+                        Err(_)  => test.assert(false)
+                        Ok(two) => test.assert(one == two)
+
+@test
+fn test_a_hole_is_a_node_every_walk_steps_over_and_still_counts() [io]
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+
+    match grbuild.remove_node_stable(g, 1)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let holed: GrGraph<Str, Float> = h
+
+            test.case("three nodes live, and the bound is still four")
+            test.assert(grbuild.node_count(holed) == 3)
+            test.assert(grbuild.index_bound(holed) == 4)
+            test.assert(not grbuild.is_live(holed, 1))
+            let live = grbuild.live_nodes(holed)
+            test.assert(list.len(live) == 3)
+            test.assert(live[0] == 0)
+            test.assert(live[1] == 2)
+
+            test.case("every edge that touched the hole is gone with it")
+            test.assert(grbuild.edge_count(holed) == 1)
+            test.assert(not grbuild.has_edge(holed, 0, 1))
+
+            test.case("a walk from 0 reaches only itself, and the pair beyond the hole is its own piece")
+            match grwalk.bfs_order(holed, 0, GrOutgoing, grwalk.all_nodes)
+                Ok(o)  => test.assert(list.len(o) == 1)
+                Err(_) => test.assert(false)
+            match grwalk.bfs_order(holed, 2, GrOutgoing, grwalk.all_nodes)
+                Ok(o)  => test.assert(list.len(o) == 2)
+                Err(_) => test.assert(false)
+
+            test.case("the components give the hole no id at all")
+            let ids = grwalk.components(holed)
+            test.assert(ids[1] == 0 - 1)
+            test.assert(grwalk.component_count(holed) == 2)
+            let parts = grwalk.component_nodes(holed)
+            test.assert(list.len(parts) == 2)
+            test.assert(list.len(parts[0]) == 1)
+            test.assert(parts[0][0] == 0)
+            test.assert(list.len(parts[1]) == 2)
+            test.assert(parts[1][0] == 2)
+
+            test.case("and an order skips it without renumbering anything")
+            match grwalk.topological_order(holed)
+                Err(_) => test.assert(false)
+                Ok(o)  =>
+                    test.assert(list.len(o) == 3)
+                    test.assert(o[0] == 0)
+                    test.assert(o[1] == 2)
+                    test.assert(o[2] == 3)
+
+            test.case("a removed node cannot be removed again, nor edged to")
+            match grbuild.remove_node_stable(holed, 1)
+                Ok(_)  => test.assert(false)
+                Err(_) => test.assert(true)
+            match grbuild.add_edge(holed, 0, 1, 1.0)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    match f
+                        GrNoSuchNode(index, _) => test.assert(index == 1)
+                        _                      => test.assert(false)
+
+            test.case("the graph still contradicts nothing, and the writer still writes")
+            test.assert(list.len(grbuild.check_graph(holed)) == 0)
+            let o = grdot.debug_options()
+            var buf = bytes.cursor_le(bytes.zeros(grdot.dot_bound(holed, [], [], o)))
+            match grdot.write_graph(holed, [], [], o, var buf)
+                Err(_) => test.assert(false)
+                Ok(n)  => test.assert(n > 0)
+
+@test
+fn test_a_csr_triple_round_trips_undirected_and_refuses_a_bad_one() [io]
+    var u: GrGraph<Str, Float> = grbuild.undirected()
+    u = grbuild.add_node(u, "a").0
+    u = grbuild.add_node(u, "b").0
+    u = grbuild.add_node(u, "c").0
+    u = match grbuild.add_edge(u, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => u
+    u = match grbuild.add_edge(u, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => u
+
+    test.case("to_csr of an undirected graph holds each edge once per endpoint")
+    let csr = grbuild.to_csr(u, GrOutgoing)
+    test.assert(list.len(csr.0) == 3)
+    test.assert(csr.0[0] == 0)
+    test.assert(csr.0[1] == 1)
+    test.assert(csr.0[2] == 3)
+    test.assert(csr.1[0] == 1)
+    test.assert(csr.1[1] == 2)
+    test.assert(csr.1[2] == 1)
+    test.assert(list.len(csr.2) == 4)
+    test.assert(csr.2[0] == 1)
+    test.assert(csr.2[1] == 0)
+    test.assert(csr.2[2] == 2)
+
+    test.case("and of_csr takes each entry once, which is what makes it the inverse")
+    match grbuild.of_csr(GrUndirected, ["a", "b", "c"], csr.0, csr.1, csr.2)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let rebuilt: GrGraph<Str, Float> = h
+            test.assert(grbuild.edge_count(rebuilt) == 2)
+            test.assert(grbuild.has_edge(rebuilt, 1, 0))
+
+    test.case("a directed graph's incoming triple is the same shape, other list")
+    let d = pair_directed()
+    let inc = grbuild.to_csr(d, GrIncoming)
+    test.assert(inc.1[0] == 1)
+    test.assert(inc.1[2] == 0)
+    test.assert(inc.2[0] == 2)
+
+    test.case("a triple that does not fit the nodes it claims is refused")
+    match grbuild.of_csr(GrDirected, ["a", "b", "c"], [0], [0], [])
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchNode(index, _) => test.assert(index == 3)
+                _                      => test.assert(false)
+    match grbuild.of_csr(GrDirected, ["a", "b", "c"], [0, 0, 0], [0, 0, 1], [])
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchEdge(index, _) => test.assert(index == 1)
+                _                      => test.assert(false)
+    match grbuild.of_csr(GrDirected, ["a", "b", "c"], [0, 0, 0], [0, 0, 1], [5])
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                GrNoSuchNode(index, _) => test.assert(index == 5)
+                _                      => test.assert(false)
+
+    test.case("an undirected self-loop in a triple is one edge and degree two")
+    match grbuild.of_csr(GrUndirected, ["a"], [0], [1], [0])
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            let looped: GrGraph<Str, Float> = h
+            test.assert(grbuild.edge_count(looped) == 1)
+            match grbuild.degree(looped, 0, GrOutgoing)
+                Ok(n)  => test.assert(n == 2)
+                Err(_) => test.assert(false)

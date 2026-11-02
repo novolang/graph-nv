@@ -1,8 +1,5 @@
 // grpath_tests.nv — the walks, the searches and the faults they answer.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: graph-nv.<module>.<fn>`.
-//
 // THE CASES ARE THE ORDERS.  A traversal is only useful when a caller
 // can say in advance which order it answers, so each walk is asserted
 // on a graph small enough that the order is written out by hand: the
@@ -81,7 +78,7 @@ fn test_a_breadth_first_search_steps_one_frontier_at_a_time() [io]
             test.assert(f0.distance == 0)
             test.assert(list.len(f0.nodes) == 1)
             test.assert(grwalk.frontier_reached(f0, 0))
-            test.assert(grwalk.frontier_reached(f0, 2) == false)
+            test.assert(not grwalk.frontier_reached(f0, 2))
 
             test.case("the next one is everything one edge away")
             match grwalk.bfs_step(g, f0, GrOutgoing, grwalk.all_nodes)
@@ -125,7 +122,7 @@ fn test_reachability_follows_the_direction_it_is_given() [io]
 
     test.case("and 0 is not reachable from 2 along them")
     match grwalk.is_reachable(g, 2, 0, GrOutgoing, grwalk.all_nodes)
-        Ok(b)  => test.assert(b == false)
+        Ok(b)  => test.assert(not b)
         Err(_) => test.assert(false)
 
     test.case("against them, it is")
@@ -148,11 +145,11 @@ fn test_strongly_connected_components_and_their_condensation() [io]
     test.case("the condensation has a node per component and no cycle")
     let c = grwalk.condensation(g)
     test.assert(grbuild.node_count(c.0) == 2)
-    test.assert(grwalk.has_cycle(c.0) == false)
+    test.assert(not grwalk.has_cycle(c.0))
     test.assert(list.len(c.1) == 3)
 
     test.case("node 2 cannot be reached from the cycle, so the graph is not strongly connected")
-    test.assert(grwalk.is_strongly_connected(g) == false)
+    test.assert(not grwalk.is_strongly_connected(g))
 
 @test
 fn test_a_completed_search_answers_costs_and_paths_without_searching_again() [io]
@@ -172,7 +169,7 @@ fn test_a_completed_search_answers_costs_and_paths_without_searching_again() [io
 
     test.case("from 2 nothing else is reached, and was_reached says so")
     match grpath.dijkstra(g, 2, GrOutgoing, edge_cost, grwalk.all_nodes)
-        Ok(d)  => test.assert(grpath.was_reached(d, 0) == false)
+        Ok(d)  => test.assert(not grpath.was_reached(d, 0))
         Err(_) => test.assert(false)
 
     test.case("several starts are one search: from 0 and 1, node 2 costs one")
@@ -248,7 +245,7 @@ fn test_a_straight_line_is_a_heuristic_that_never_overestimates() [io]
 fn test_a_fault_names_what_was_wrong_in_the_callers_own_terms() [io]
     test.case("a missing node is a fault about the caller's arguments")
     let missing = grfault.no_such_node(7, 3)
-    test.assert(grfault.is_about_the_graph(missing) == false)
+    test.assert(not grfault.is_about_the_graph(missing))
 
     test.case("and it has no cycle to render")
     test.assert(list.len(grfault.cycle_of(missing)) == 0)

@@ -1,0 +1,28 @@
+// hostile_tests.nv — adjacency triples whose spans are as large as an
+// Int allows.
+
+use std.test
+use std.list
+use grbuild
+use grfault
+
+fn refused<N>(r: Result<GrGraph<N, Float>, GrFault>) -> Bool []
+    match r
+        Err(_) => true
+        Ok(_)  => false
+
+@test
+fn test_a_csr_row_of_the_largest_span_is_refused() [io]
+    test.case("a start of 1 and a span of 2^63 - 1")
+    test.assert(refused(grbuild.of_csr(GrDirected, ["a", "b"], [1, 0], [9223372036854775807, 0], [1, 0])))
+
+    test.case("a start of 2^63 - 1 and a span of 1")
+    test.assert(refused(grbuild.of_csr(GrDirected, ["a", "b"], [9223372036854775807, 0], [1, 0], [1, 0])))
+
+    test.case("rows that together claim more than the neighbour list holds")
+    test.assert(refused(grbuild.of_csr(GrDirected, ["a", "b", "c"], [0, 0, 0], [2, 2, 2], [1, 2])))
+
+    test.case("an honest triple still builds")
+    match grbuild.of_csr(GrDirected, ["a", "b", "c"], [0, 1, 2], [1, 1, 0], [1, 2])
+        Ok(g)  => test.assert(list.len(g.edges) == 2)
+        Err(_) => test.assert(false)

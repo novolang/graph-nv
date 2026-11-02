@@ -1,7 +1,5 @@
 // grfault.nv — why a graph operation was refused.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // MOST GRAPH OPERATIONS CANNOT FAIL, AND THE SURFACE SAYS WHICH CAN.
 // A breadth-first search from a node that exists always answers
 // something; a topological sort of a graph with a cycle does not.  So
@@ -68,6 +66,31 @@ pub enum GrFault
     // Two nodes given where the operation needs them to differ.
     GrSameNode(index: Int)
 
+// The name a node is rendered with, given the caller's list.
+//
+// The index as text when the list is empty or short, which is what
+// makes `cycle_text` work for a caller with no names at all.
+fn node_name(names: [Str], index: Int) -> Str
+    if index >= 0 and index < list.len(names)
+        names[index]
+    else
+        "${index}"
+
+// The cycle as `a -> b -> c -> a`, with the caller's own node names.
+//
+// Closes back on the first node, which is what makes it read as a
+// cycle rather than as a path.  An empty cycle renders as the empty
+// string: there is nothing to draw.
+fn cycle_arrow(cycle: [Int], names: [Str]) -> Str
+    var text = ""
+    for i in 0..list.len(cycle)
+        if i > 0
+            text = text + " -> "
+        text = text + node_name(names, cycle[i])
+    if list.len(cycle) > 0
+        text = text + " -> " + node_name(names, cycle[0])
+    text
+
 // The standard `Error` implementation, so a refused operation is
 // reported by anything that reports errors.
 //
@@ -83,11 +106,36 @@ impl Error for GrFault
     // "this graph has a cycle" sends a caller looking for it and
     // "a -> b -> c -> a" does not.
     fn message(self) -> Str
-        todo("graph-nv.grfault.GrFault.message")
+        match self
+            GrNoSuchNode(index, count)                      =>
+                "graph: node ${index} is not in the graph, which has ${count}"
+            GrNoSuchEdge(index, count)                      =>
+                "graph: edge ${index} is not in the graph, which has ${count}"
+            GrCyclic(cycle)                                 =>
+                "graph: a cycle " + cycle_arrow(cycle, [])
+            GrNegativeWeight(edge, weight)                  =>
+                "graph: edge ${edge} costs ${weight}, and Dijkstra needs every cost at or above zero"
+            GrHeuristicInadmissible(node, estimate, actual) =>
+                "graph: the heuristic estimates ${estimate} at node ${node}, but the cost to the goal is ${actual}"
+            GrEmptyGraph                                    =>
+                "graph: there is no node to lay out"
+            GrBadLayoutParameter(what, value)               =>
+                "graph: ${what} is ${value}, which cannot produce a layout"
+            GrBadIdentifier(text)                           =>
+                "graph: this label cannot be written as a DOT identifier: ${text}"
+            GrBufferTooSmall(want, have)                    =>
+                "graph: the cursor has ${have} bytes and the write needs ${want}"
+            GrWrongDirectedness(wanted)                     =>
+                if wanted
+                    "graph: this operation needs a directed graph, and it was given an undirected one"
+                else
+                    "graph: this operation needs an undirected graph, and it was given a directed one"
+            GrSameNode(index)                               =>
+                "graph: node ${index} was given where two different nodes are needed"
 
 // A missing node, built.
 pub fn no_such_node(index: Int, count: Int) -> GrFault
-    todo("graph-nv.grfault.no_such_node")
+    GrNoSuchNode(index, count)
 
 // Whether a fault says the graph's shape was wrong rather than the
 // caller's arguments.
@@ -96,11 +144,17 @@ pub fn no_such_node(index: Int, count: Int) -> GrFault
 // The distinction a caller acts on: a wrong index is its own bug and a
 // cycle is its data's.
 pub fn is_about_the_graph(f: GrFault) -> Bool
-    todo("graph-nv.grfault.is_about_the_graph")
+    match f
+        GrCyclic(_)            => true
+        GrNegativeWeight(_, _) => true
+        GrWrongDirectedness(_) => true
+        _                      => false
 
 // The cycle a `GrCyclic` carries, or an empty list.
 pub fn cycle_of(f: GrFault) -> [Int]
-    todo("graph-nv.grfault.cycle_of")
+    match f
+        GrCyclic(cycle) => cycle[:]
+        _               => []
 
 // The cycle rendered as `a -> b -> c -> a`, with the caller's own node
 // names.
@@ -110,4 +164,6 @@ pub fn cycle_of(f: GrFault) -> [Int]
 // renderer that printed indices would produce a message nobody can act
 // on.  A caller with no names passes an empty list and gets indices.
 pub fn cycle_text(f: GrFault, names: [Str]) -> Str
-    todo("graph-nv.grfault.cycle_text")
+    match f
+        GrCyclic(cycle) => cycle_arrow(cycle, names)
+        _               => ""

@@ -2,8 +2,6 @@
 // order, strongly connected components, and the components of an
 // undirected graph.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **EVERY TRAVERSAL TAKES A NODE FILTER, AND THAT IS NOT A
 // CONVENIENCE.**  The first real consumer of this package walks a graph
 // of territories and asks which of them are reachable from a
@@ -34,6 +32,288 @@
 // topological sort and Tarjan's algorithm are built from, and a library
 // that only answered the first makes its caller reimplement the second.
 
+use std.list
+use grbuild
+use grfault
+
+// Whether a seen list marks a node.
+//
+// Bounds-guarded on both ends: a seen list is sized by `index_bound`,
+// and a caller's index may be anything at all.
+fn been(seen: [Bool], node: Int) -> Bool
+    node >= 0 and node < list.len(seen) and seen[node]
+
+// A seen list with one entry per index, all false.
+fn unseen<N, E>(g: GrGraph<N, E>) -> [Bool]
+    var out: [Bool] = list.map(0..grbuild.index_bound(g), i => false)
+    out
+
+// The smaller of two node indices.
+fn smaller(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+// The neighbours of a node, as a plain list.
+//
+// `grbuild.neighbors` answers a `Result` because a caller may name a
+// node that is not there; every walk here has already checked its own
+// node, and this unwraps the answer once instead of at every call site.
+fn joiners<N, E>(g: GrGraph<N, E>, node: Int, d: GrDirection) -> [Int]
+    match grbuild.neighbors(g, node, d)
+        Ok(ns) => ns
+        Err(_) => []
+
+// The neighbours of a node ignoring edge direction, as a plain list.
+fn adjoint<N, E>(g: GrGraph<N, E>, node: Int) -> [Int]
+    match grbuild.undirected_neighbors(g, node)
+        Ok(ns) => ns
+        Err(_) => []
+
+// The edges leaving a node, as a plain list.
+fn outgoing<N, E>(g: GrGraph<N, E>, node: Int) -> [Int]
+    match grbuild.edges_of(g, node, GrOutgoing)
+        Ok(es) => es
+        Err(_) => []
+
+// The endpoint of an edge index that is not `node`, or `-1`.
+fn far_end<N, E>(g: GrGraph<N, E>, edge: Int, node: Int) -> Int
+    match grbuild.edge_at(g, edge)
+        Ok(e)  =>
+            if e.source == node
+                e.target
+            else
+                e.source
+        Err(_) => 0 - 1
+
+// The two endpoints of an edge index, or `(-1, -1)`.
+fn ends<N, E>(g: GrGraph<N, E>, edge: Int) -> (Int, Int)
+    match grbuild.edge_at(g, edge)
+        Ok(e)  => (e.source, e.target)
+        // cov: skip — the one caller walks 0..edge_count, so every index it
+        // passes is an edge; this is the total form of the helper.
+        Err(_) => (0 - 1, 0 - 1)
+
+// How many edges enter a node.
+fn in_degree<N, E>(g: GrGraph<N, E>, node: Int) -> Int
+    match grbuild.degree(g, node, GrIncoming)
+        Ok(d)  => d
+        // cov: skip — both callers check is_live on the same index before
+        // calling, and degree refuses on that same predicate.
+        Err(_) => 0
+
+// The first node index in a list that is not live, or `-1`.
+fn first_dead<N, E>(g: GrGraph<N, E>, nodes: [Int]) -> Int
+    var bad = 0 - 1
+    for n in nodes
+        if bad < 0 and not grbuild.is_live(g, n)
+            bad = n
+    bad
+
+// A breadth-first order from several starts, marking into `seen`.
+//
+// The one implementation every breadth-first walk here is: the public
+// functions differ in how they validate a start and in what they do
+// with the order.
+fn bfs_from<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection, keep: fn(Int) -> Bool,
+                  var seen: [Bool]) -> [Int]
+    var order: [Int] = []
+    var queue: [Int] = []
+    for s in starts
+        if not been(seen, s) and keep(s)
+            seen[s] = true
+            queue = list.push(queue, s)
+            order = list.push(order, s)
+    while list.len(queue) > 0
+        var ahead: [Int] = []
+        for v in queue
+            for w in joiners(g, v, d)
+                if not been(seen, w) and keep(w)
+                    seen[w] = true
+                    ahead = list.push(ahead, w)
+                    order = list.push(order, w)
+        queue = ahead
+    order
+
+// How many live nodes one breadth-first walk reaches.
+fn reached_count<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection) -> Int
+    var seen = unseen(g)
+    var queue: [Int] = []
+    if grbuild.is_live(g, start)
+        seen[start] = true
+        queue = list.push(queue, start)
+    var head = 0
+    var count = 0
+    while list.len(queue) > 0
+        var ahead: [Int] = []
+        for v in queue
+            count = count + 1
+            for w in joiners(g, v, d)
+                if not been(seen, w)
+                    seen[w] = true
+                    ahead = list.push(ahead, w)
+        queue = ahead
+    count
+
+// A depth-first PRE-order walk from a node already known live and kept.
+//
+// A node is marked as it is entered, before its neighbours are looked
+// at, which is what makes the walk terminate on a cyclic graph: an edge
+// back into the path meets a node that is already marked and stops
+// there instead of walking the cycle again.
+fn dfs_pre<N, E>(g: GrGraph<N, E>, v: Int, d: GrDirection, keep: fn(Int) -> Bool, var seen: [Bool],
+                 var order: [Int])
+    seen[v] = true
+    order = list.push(order, v)
+    for w in joiners(g, v, d)
+        if not been(seen, w) and keep(w)
+            dfs_pre(g, w, d, keep, var seen, var order)
+
+// The same, marking a node after its descendants.
+fn dfs_post<N, E>(g: GrGraph<N, E>, v: Int, d: GrDirection, keep: fn(Int) -> Bool, var seen: [Bool],
+                  var order: [Int])
+    seen[v] = true
+    for w in joiners(g, v, d)
+        if not been(seen, w) and keep(w)
+            dfs_post(g, w, d, keep, var seen, var order)
+    order = list.push(order, v)
+
+// The cycle a node's parent chain closes at `w`, from `w` back to the
+// node the edge was found from.
+//
+// `colour[w] == 1` means `w` is on the walk's own path, and the parent
+// pointers from `v` are that path walked backwards, so the chain from
+// `v` reaches `w` in one step per node of the cycle.  Reversed, the
+// answer reads the way the cycle does.
+fn close_cycle(parent: [Int], v: Int, w: Int) -> [Int]
+    var back: [Int] = [v]
+    var cur = v
+    while cur != w
+        cur = parent[cur]
+        back = list.push(back, cur)
+    list.rev(back)
+
+// One depth-first pass of the cycle search.
+//
+// Three colours: 0 is unvisited, 1 is on the current path, 2 is done.
+// A grey neighbour is a cycle.  `parent_edge` is the edge the walk
+// arrived by, which is skipped — on an undirected graph the edge back
+// to where the walk came from is not a cycle, while a SELF-LOOP and a
+// PARALLEL SECOND EDGE between the same two nodes are, and both are
+// found because they are edges the walk did not arrive by.
+//
+// The cycle is RETURNED rather than written into an out-parameter: a
+// `var` list parameter's reassignment does not reach the caller, so the
+// obvious `var found: [Int]` would leave the frame above holding the
+// empty list it started with.  Filed as
+// language/a-var-list-parameter-that-is-reassigned-does-not-write-back.
+fn seek_cycle<N, E>(g: GrGraph<N, E>, v: Int, parent_edge: Int, var colour: [Int],
+                    var parent: [Int]) -> [Int]
+    colour[v] = 1
+    var found: [Int] = []
+    for e in outgoing(g, v)
+        if list.len(found) == 0 and e != parent_edge
+            let w = far_end(g, e, v)
+            if w >= 0
+                if colour[w] == 1
+                    found = close_cycle(parent, v, w)
+                else if colour[w] == 0
+                    parent[w] = v
+                    let deeper = seek_cycle(g, w, e, var colour, var parent)
+                    if list.len(deeper) > 0
+                        return deeper
+    colour[v] = 2
+    found
+
+// Tarjan's walk state.
+//
+// The stack and the answers live in `var` FIELDS of one value rather
+// than in `var` parameters, because a `var` list parameter's
+// reassignment does not reach the caller: the pop below is
+// `list.slice(stack, 0, n - 1)` bound back into the stack, and with the
+// stack a parameter every frame above would go on holding the whole
+// list.  A field write on a `var` struct parameter does reach the
+// caller.  Filed as
+// language/a-var-list-parameter-that-is-reassigned-does-not-write-back.
+struct GrTarjan
+    // The nodes whose component is not settled yet, oldest first.
+    var stack: [Int]
+    // The discovery index of each node, `-1` before it is seen.
+    var index: [Int]
+    // The lowest discovery index reachable from each node.
+    var low: [Int]
+    // Whether each node is still on the stack.
+    var on_stack: [Bool]
+    // One entry per node discovered so far — which is also the counter.
+    var assigned: [Int]
+    // The components, in the order they were closed.
+    var parts: [[Int]]
+
+// One pass of Tarjan's algorithm from a node.
+//
+// The discovery counter is `list.len(st.assigned)` rather than a `var
+// Int` parameter: a scalar `var` parameter's write does not reach the
+// caller, and every recursive call needs to see the same counter.  The
+// list of assigned nodes is the counter.
+fn tarjan<N, E>(g: GrGraph<N, E>, v: Int, var st: GrTarjan)
+    st.index[v] = list.len(st.assigned)
+    list.push(st.assigned, v)
+    st.low[v] = st.index[v]
+    list.push(st.stack, v)
+    st.on_stack[v] = true
+    for w in joiners(g, v, GrOutgoing)
+        if st.index[w] < 0
+            tarjan(g, w, var st)
+            st.low[v] = smaller(st.low[v], st.low[w])
+        else if st.on_stack[w]
+            st.low[v] = smaller(st.low[v], st.index[w])
+    if st.low[v] == st.index[v]
+        var part: [Int] = []
+        var done = false
+        while not done
+            let top = st.stack[list.len(st.stack) - 1]
+            st.stack = list.slice(st.stack, 0, list.len(st.stack) - 1)
+            st.on_stack[top] = false
+            part = list.push(part, top)
+            if top == v
+                done = true
+        part = list.sort(part)
+        list.push(st.parts, part)
+
+// The component each node belongs to, numbered in ascending order of
+// the smallest node index in it and `-1` for a hole.
+//
+// This is the undirected reading: an edge joins its endpoints whichever
+// way it points.  Every component walk here is this one, and the
+// numbering is what makes the other three answers agree with it.
+fn component_ids<N, E>(g: GrGraph<N, E>) -> [Int]
+    let bound = grbuild.index_bound(g)
+    var ids: [Int] = list.map(0..bound, i => 0 - 1)
+    var next = 0
+    for i in 0..bound
+        if grbuild.is_live(g, i) and ids[i] < 0
+            ids[i] = next
+            var queue: [Int] = [i]
+            while list.len(queue) > 0
+                var ahead: [Int] = []
+                for v in queue
+                    for w in adjoint(g, v)
+                        if ids[w] < 0
+                            ids[w] = next
+                            ahead = list.push(ahead, w)
+                queue = ahead
+            next = next + 1
+    ids
+
+// Whether an edge list already holds an edge from `from` to `to`.
+fn joins(links: [GrEdge<Int>], from: Int, to: Int) -> Bool
+    var found = false
+    for e in links
+        if e.source == from and e.target == to
+            found = true
+    found
+
 // Whether a filter admits a node.
 //
 // Published as a named function rather than left to every caller,
@@ -41,12 +321,12 @@
 // Bool { true }` in every program is the thing a library exists to
 // prevent.
 pub fn all_nodes(node: Int) -> Bool
-    todo("graph-nv.grwalk.all_nodes")
+    true
 
 // Never admits a node.  For a test, and for a caller disabling a walk
 // without a branch at its call site.
 pub fn no_nodes(node: Int) -> Bool
-    todo("graph-nv.grwalk.no_nodes")
+    false
 
 // One frontier of a breadth-first search.
 //
@@ -83,7 +363,10 @@ pub struct GrFrontier
 // ```
 pub fn bfs_order<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
                        keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.bfs_order")
+    if not grbuild.is_live(g, start)
+        return Err(GrNoSuchNode(start, grbuild.node_count(g)))
+    var seen = unseen(g)
+    Ok(bfs_from(g, [start], d, keep, var seen))
 
 // The nodes reachable from any of several starts, in breadth-first
 // order.
@@ -94,7 +377,11 @@ pub fn bfs_order<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
 // nodes twice and its distances are from the wrong start.
 pub fn bfs_order_from<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection,
                             keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.bfs_order_from")
+    let bad = first_dead(g, starts)
+    if bad >= 0
+        return Err(GrNoSuchNode(bad, grbuild.node_count(g)))
+    var seen = unseen(g)
+    Ok(bfs_from(g, starts, d, keep, var seen))
 
 // How far each node is from `start`, in edges, or `-1` for unreached.
 //
@@ -103,11 +390,39 @@ pub fn bfs_order_from<N, E>(g: GrGraph<N, E>, starts: [Int], d: GrDirection,
 // million entries allocates a million times to say "unreached".
 pub fn bfs_distances<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
                            keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.bfs_distances")
+    if not grbuild.is_live(g, start)
+        return Err(GrNoSuchNode(start, grbuild.node_count(g)))
+    var out: [Int] = list.map(0..grbuild.index_bound(g), i => 0 - 1)
+    var seen = unseen(g)
+    var queue: [Int] = []
+    if keep(start)
+        seen[start] = true
+        queue = list.push(queue, start)
+    var reach = 0
+    while list.len(queue) > 0
+        var ahead: [Int] = []
+        for v in queue
+            out[v] = reach
+            for w in joiners(g, v, d)
+                if not been(seen, w) and keep(w)
+                    seen[w] = true
+                    ahead = list.push(ahead, w)
+        queue = ahead
+        reach = reach + 1
+    Ok(out)
 
 // The first frontier of a breadth-first search.
 pub fn bfs_start<N, E>(g: GrGraph<N, E>, starts: [Int]) -> Result<GrFrontier, GrFault>
-    todo("graph-nv.grwalk.bfs_start")
+    let bad = first_dead(g, starts)
+    if bad >= 0
+        return Err(GrNoSuchNode(bad, grbuild.node_count(g)))
+    var seen = unseen(g)
+    var first: [Int] = []
+    for s in starts
+        if not been(seen, s)
+            seen[s] = true
+            first = list.push(first, s)
+    Ok(GrFrontier { nodes: first, distance: 0, seen: seen })
 
 // The next frontier.
 //
@@ -117,18 +432,31 @@ pub fn bfs_start<N, E>(g: GrGraph<N, E>, starts: [Int]) -> Result<GrFrontier, Gr
 // check twice.
 pub fn bfs_step<N, E>(g: GrGraph<N, E>, f: GrFrontier, d: GrDirection,
                       keep: fn(Int) -> Bool) -> Result<GrFrontier, GrFault>
-    todo("graph-nv.grwalk.bfs_step")
+    var seen = list.clone(f.seen)
+    var next: [Int] = []
+    for v in f.nodes
+        for w in joiners(g, v, d)
+            if not been(seen, w) and keep(w)
+                seen[w] = true
+                next = list.push(next, w)
+    Ok(GrFrontier { nodes: next, distance: f.distance + 1, seen: seen })
 
 // Whether a node was reached by a frontier's search so far.
 pub fn frontier_reached(f: GrFrontier, node: Int) -> Bool
-    todo("graph-nv.grwalk.frontier_reached")
+    been(f.seen, node)
 
 // The nodes reachable from `start`, in depth-first PRE-order.
 //
 // What a caller means by "depth first": a node before its descendants.
 pub fn dfs_preorder<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
                           keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.dfs_preorder")
+    if not grbuild.is_live(g, start)
+        return Err(GrNoSuchNode(start, grbuild.node_count(g)))
+    var seen = unseen(g)
+    var order: [Int] = []
+    if keep(start)
+        dfs_pre(g, start, d, keep, var seen, var order)
+    Ok(order)
 
 // The same, in POST-order — a node after its descendants.
 //
@@ -137,7 +465,13 @@ pub fn dfs_preorder<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
 // would otherwise reimplement the walk.
 pub fn dfs_postorder<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
                            keep: fn(Int) -> Bool) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.dfs_postorder")
+    if not grbuild.is_live(g, start)
+        return Err(GrNoSuchNode(start, grbuild.node_count(g)))
+    var seen = unseen(g)
+    var order: [Int] = []
+    if keep(start)
+        dfs_post(g, start, d, keep, var seen, var order)
+    Ok(order)
 
 // Whether `to` is reachable from `from`.
 //
@@ -146,7 +480,28 @@ pub fn dfs_postorder<N, E>(g: GrGraph<N, E>, start: Int, d: GrDirection,
 // graph should not build the whole order to answer a boolean.
 pub fn is_reachable<N, E>(g: GrGraph<N, E>, from: Int, to: Int, d: GrDirection,
                           keep: fn(Int) -> Bool) -> Result<Bool, GrFault>
-    todo("graph-nv.grwalk.is_reachable")
+    if not grbuild.is_live(g, from)
+        return Err(GrNoSuchNode(from, grbuild.node_count(g)))
+    if not grbuild.is_live(g, to)
+        return Err(GrNoSuchNode(to, grbuild.node_count(g)))
+    var found = false
+    var seen = unseen(g)
+    var queue: [Int] = []
+    if keep(from)
+        seen[from] = true
+        queue = list.push(queue, from)
+    var head = 0
+    while head < list.len(queue) and not found
+        let v = queue[head]
+        head = head + 1
+        if v == to
+            found = true
+        else
+            for w in joiners(g, v, d)
+                if not been(seen, w) and keep(w)
+                    seen[w] = true
+                    queue = list.push(queue, w)
+    Ok(found)
 
 // ── Order and cycles ────────────────────────────────────────────────
 
@@ -161,11 +516,38 @@ pub fn is_reachable<N, E>(g: GrGraph<N, E>, from: Int, to: Int, d: GrDirection,
 // A graph with a cycle is `GrCyclic` CARRYING THE CYCLE, because "this
 // graph has a cycle" sends a caller looking for it.
 pub fn topological_order<N, E>(g: GrGraph<N, E>) -> Result<[Int], GrFault>
-    todo("graph-nv.grwalk.topological_order")
+    if not grbuild.is_directed(g)
+        return Err(GrWrongDirectedness(true))
+    let bound = grbuild.index_bound(g)
+    var indeg: [Int] = []
+    var taken: [Bool] = []
+    for i in 0..bound
+        var deg = 0
+        if grbuild.is_live(g, i)
+            deg = in_degree(g, i)
+        indeg = list.push(indeg, deg)
+        taken = list.push(taken, false)
+    var order: [Int] = []
+    var progress = true
+    while progress
+        progress = false
+        var pick = 0 - 1
+        for i in 0..bound
+            if pick < 0 and grbuild.is_live(g, i) and not taken[i] and indeg[i] == 0
+                pick = i
+        if pick >= 0
+            taken[pick] = true
+            order = list.push(order, pick)
+            progress = true
+            for w in joiners(g, pick, GrOutgoing)
+                indeg[w] = indeg[w] - 1
+    if list.len(order) != grbuild.node_count(g)
+        return Err(GrCyclic(find_cycle(g)))
+    Ok(order)
 
 // Whether the graph has a cycle.
 pub fn has_cycle<N, E>(g: GrGraph<N, E>) -> Bool
-    todo("graph-nv.grwalk.has_cycle")
+    list.len(find_cycle(g)) > 0
 
 // One cycle, as the nodes around it closing on the first, or an empty
 // list.
@@ -174,7 +556,17 @@ pub fn has_cycle<N, E>(g: GrGraph<N, E>) -> Bool
 // wants only the cycle — a diagnostic, a lint — should not have to
 // provoke a failure to get it.
 pub fn find_cycle<N, E>(g: GrGraph<N, E>) -> [Int]
-    todo("graph-nv.grwalk.find_cycle")
+    let bound = grbuild.index_bound(g)
+    var colour: [Int] = []
+    var parent: [Int] = []
+    for i in 0..bound
+        colour = list.push(colour, 0)
+        parent = list.push(parent, 0 - 1)
+    var found: [Int] = []
+    for i in 0..bound
+        if list.len(found) == 0 and colour[i] == 0 and grbuild.is_live(g, i)
+            found = seek_cycle(g, i, 0 - 1, var colour, var parent)
+    found
 
 // The nodes at each "level" of a directed acyclic graph.
 //
@@ -183,7 +575,45 @@ pub fn find_cycle<N, E>(g: GrGraph<N, E>) -> [Int]
 // build scheduler runs in parallel and the layering `grlay.layered`
 // draws, computed once here so the two agree.
 pub fn layers<N, E>(g: GrGraph<N, E>) -> Result<[[Int]], GrFault>
-    todo("graph-nv.grwalk.layers")
+    if not grbuild.is_directed(g)
+        return Err(GrWrongDirectedness(true))
+    let bound = grbuild.index_bound(g)
+    var indeg: [Int] = []
+    var level: [Int] = []
+    for i in 0..bound
+        var deg = 0
+        if grbuild.is_live(g, i)
+            deg = in_degree(g, i)
+        indeg = list.push(indeg, deg)
+        level = list.push(level, 0)
+    var queue: [Int] = []
+    for i in 0..bound
+        if grbuild.is_live(g, i) and indeg[i] == 0
+            queue = list.push(queue, i)
+    var head = 0
+    var placed = 0
+    while list.len(queue) > 0
+        var ahead: [Int] = []
+        for v in queue
+            placed = placed + 1
+            for w in joiners(g, v, GrOutgoing)
+                if level[w] < level[v] + 1
+                    level[w] = level[v] + 1
+                indeg[w] = indeg[w] - 1
+                if indeg[w] == 0
+                    ahead = list.push(ahead, w)
+        queue = ahead
+    if placed != grbuild.node_count(g)
+        return Err(GrCyclic(find_cycle(g)))
+    var depth = 0
+    for i in 0..bound
+        if grbuild.is_live(g, i) and level[i] + 1 > depth
+            depth = level[i] + 1
+    var out: [[Int]] = list.map(0..depth, k => [])
+    for i in 0..bound
+        if grbuild.is_live(g, i)
+            list.push(out[level[i]], i)
+    Ok(out)
 
 // ── Components ──────────────────────────────────────────────────────
 
@@ -194,15 +624,24 @@ pub fn layers<N, E>(g: GrGraph<N, E>) -> Result<[[Int]], GrFault>
 // graph and what a caller asking "is this graph in one piece" wants.
 // `-1` for a node that is not live.
 pub fn components<N, E>(g: GrGraph<N, E>) -> [Int]
-    todo("graph-nv.grwalk.components")
+    component_ids(g)
 
 // How many connected components the graph has.
 pub fn component_count<N, E>(g: GrGraph<N, E>) -> Int
-    todo("graph-nv.grwalk.component_count")
+    var count = 0
+    for id in component_ids(g)
+        if id >= count
+            count = id + 1
+    count
 
 // The nodes of each connected component, each list ascending.
 pub fn component_nodes<N, E>(g: GrGraph<N, E>) -> [[Int]]
-    todo("graph-nv.grwalk.component_nodes")
+    let ids = component_ids(g)
+    var out: [[Int]] = list.map(0..component_count(g), k => [])
+    for i in 0..list.len(ids)
+        if ids[i] >= 0
+            list.push(out[ids[i]], i)
+    out
 
 // The strongly connected components, by Tarjan's algorithm.
 //
@@ -216,11 +655,30 @@ pub fn component_nodes<N, E>(g: GrGraph<N, E>) -> [[Int]]
 // wants exactly that order, and re-deriving it costs another
 // traversal.
 pub fn strongly_connected<N, E>(g: GrGraph<N, E>) -> [[Int]]
-    todo("graph-nv.grwalk.strongly_connected")
+    let bound = grbuild.index_bound(g)
+    var index: [Int] = []
+    var low: [Int] = []
+    var on_stack: [Bool] = []
+    for i in 0..bound
+        index = list.push(index, 0 - 1)
+        low = list.push(low, 0)
+        on_stack = list.push(on_stack, false)
+    var st = GrTarjan { stack: [], index: index, low: low, on_stack: on_stack,
+                        assigned: [], parts: [] }
+    for i in 0..bound
+        if grbuild.is_live(g, i) and st.index[i] < 0
+            tarjan(g, i, var st)
+    st.parts
 
 // Which strongly connected component each node belongs to.
 pub fn scc_of_node<N, E>(g: GrGraph<N, E>) -> [Int]
-    todo("graph-nv.grwalk.scc_of_node")
+    let parts = strongly_connected(g)
+    var ids: [Int] = list.map(0..grbuild.index_bound(g), i => 0 - 1)
+    for k in 0..list.len(parts)
+        let part = parts[k]
+        for v in part
+            ids[v] = k
+    ids
 
 // The condensation: one node per strongly connected component, with an
 // edge wherever the original had one between two components.
@@ -231,15 +689,32 @@ pub fn scc_of_node<N, E>(g: GrGraph<N, E>) -> [Int]
 // Answers the graph and the mapping from original node to condensed
 // node.
 pub fn condensation<N, E>(g: GrGraph<N, E>) -> (GrGraph<Int, Int>, [Int])
-    todo("graph-nv.grwalk.condensation")
+    let ids = scc_of_node(g)
+    let parts = strongly_connected(g)
+    var weights: [Int] = list.map(0..list.len(parts), k => k)
+    var links: [GrEdge<Int>] = []
+    for e in 0..grbuild.edge_count(g)
+        let pair = ends(g, e)
+        if pair.0 >= 0
+            let from = ids[pair.0]
+            let to = ids[pair.1]
+            if from != to and not joins(links, from, to)
+                links = list.push(links, GrEdge { source: from, target: to, weight: 0 })
+    let built: GrGraph<Int, Int> = grbuild.of_edges(GrDirected, weights, links)!
+    (built, ids)
 
 // Whether every node is reachable from every other, following edges.
 pub fn is_strongly_connected<N, E>(g: GrGraph<N, E>) -> Bool
-    todo("graph-nv.grwalk.is_strongly_connected")
+    let live = grbuild.live_nodes(g)
+    if list.len(live) == 0
+        return true
+    let start = live[0]
+    let count = grbuild.node_count(g)
+    reached_count(g, start, GrOutgoing) == count and reached_count(g, start, GrIncoming) == count
 
 // Whether the graph is in one connected piece.
 pub fn is_connected<N, E>(g: GrGraph<N, E>) -> Bool
-    todo("graph-nv.grwalk.is_connected")
+    component_count(g) <= 1
 
 // Whether the graph is bipartite, and the two-colouring if it is.
 //
@@ -248,4 +723,24 @@ pub fn is_connected<N, E>(g: GrGraph<N, E>) -> Bool
 // scheduling constraint — and a second walk to recover them is a walk
 // this one already did.  An empty list means it is not bipartite.
 pub fn two_colouring<N, E>(g: GrGraph<N, E>) -> [Int]
-    todo("graph-nv.grwalk.two_colouring")
+    let bound = grbuild.index_bound(g)
+    var colour: [Int] = list.map(0..bound, i => 0 - 1)
+    var ok = true
+    for s in 0..bound
+        if ok and grbuild.is_live(g, s) and colour[s] < 0
+            colour[s] = 0
+            var queue: [Int] = [s]
+            while list.len(queue) > 0
+                var ahead: [Int] = []
+                for v in queue
+                    for w in adjoint(g, v)
+                        if colour[w] < 0
+                            colour[w] = 1 - colour[v]
+                            ahead = list.push(ahead, w)
+                        else if colour[w] == colour[v]
+                            ok = false
+                queue = ahead
+    if ok
+        colour
+    else
+        []

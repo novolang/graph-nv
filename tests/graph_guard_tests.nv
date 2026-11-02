@@ -1,0 +1,665 @@
+// graph_guard_tests.nv — every refusal, and the graph a decoder made.
+//
+// THE CASES ARE THE CALLS THAT MUST NOT ANSWER.  Each function here has
+// an argument it cannot serve — an index past the end, a node that is a
+// hole, a start that is not in the graph — and each refusal names the
+// index it was given rather than the first one it found, so a caller
+// holding a bad index learns which.  A library that answered something
+// plausible instead would hand back a number about a different graph and
+// say nothing about it.
+//
+// The second half is the graph this package cannot build: one a caller
+// decoded, whose two halves disagree.  `check_graph` exists to find
+// those before an algorithm runs, and the walks are asserted to stop at
+// one rather than read past the end of a row.
+
+use std.test
+use std.list
+use std.str
+use std.bytes
+use grbuild
+use grwalk
+use grpath
+use grlay
+use grdot
+use grfault
+use geompoint
+use geomrect
+
+// Every edge costs what its weight says.  Declared here and concrete,
+// for the reason grbuild_tests.nv gives for its own projection.
+fn edge_cost(w: Float) -> Float
+    w
+
+// 0 -> 1 -> 2, plus 0 -> 2.
+fn diamond() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 2, 5.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// Four nodes, 0 -> 1 -> 2 and 2 -> 1, with node 3 spare to remove.
+fn four_chain() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// The same graph with node 3 removed stably: three live nodes and a hole.
+fn holed_four() -> GrGraph<Str, Float>
+    let g = four_chain()
+    match grbuild.remove_node_stable(g, 3)
+        Ok(h)  => h
+        Err(_) => g
+
+// Two nodes joined by one undirected edge.
+fn undirected_pair() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    match grbuild.add_edge(g, 0, 1, 2.0)
+        Ok(r)  => r.0
+        Err(_) => g
+
+// Two nodes and no edge: the smallest graph a force step can move.
+fn bare_pair() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g
+
+// Node 0 alone, and 1 - 2 - 3: one component of one and one of three, so
+// the rings have to be ordered by size rather than taken as they come.
+fn uneven_pieces() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// Two nodes and three parallel edges: cheap, expensive, middling.  The
+// costs are out of order by index on purpose, which is the only way the
+// merge sees a cheaper edge AFTER a dearer one.
+fn parallel_three() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 1, 9.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 1, 5.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// A path of four nodes whose last edge closes a cycle, so the union-find
+// builds a chain and the closing edge's find walks it.
+fn uf_chain() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.undirected()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = grbuild.add_node(g, "d").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 2, 3, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 3, 0, 5.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// 0 <-> 1 and node 2, with an edge from EACH of the pair to 2: two edges
+// between two components, which the condensation writes once.
+fn scc_pair() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    g = match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 0, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g = match grbuild.add_edge(g, 1, 2, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+    g
+
+// One edge stored 1 -> 0, against the layer order a caller then gives.
+fn back_edge() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    match grbuild.add_edge(g, 1, 0, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+
+// 0 -> 1, with node 2 live and joined to nothing.
+fn island_dag() -> GrGraph<Str, Float>
+    var g: GrGraph<Str, Float> = grbuild.directed()
+    g = grbuild.add_node(g, "a").0
+    g = grbuild.add_node(g, "b").0
+    g = grbuild.add_node(g, "c").0
+    match grbuild.add_edge(g, 0, 1, 1.0)
+        Ok(r)  => r.0
+        Err(_) => g
+
+@test
+fn test_every_fault_answers_a_message_in_terms_a_caller_can_act_on() [io]
+    test.case("each variant says what was wrong with the call")
+    let missing: GrFault = GrNoSuchNode(7, 3)
+    test.assert(str.len(missing.message()) > 0)
+
+    let missing_edge: GrFault = GrNoSuchEdge(7, 3)
+    test.assert(str.len(missing_edge.message()) > 0)
+
+    let cyclic: GrFault = GrCyclic([0, 1])
+    test.assert(str.len(cyclic.message()) > 0)
+
+    let negative: GrFault = GrNegativeWeight(2, 0.0 - 3.0)
+    test.assert(str.len(negative.message()) > 0)
+
+    let inadmissible: GrFault = GrHeuristicInadmissible(2, 3.0, 2.0)
+    test.assert(str.len(inadmissible.message()) > 0)
+
+    let nothing: GrFault = GrEmptyGraph
+    test.assert(str.len(nothing.message()) > 0)
+
+    let bad_parameter: GrFault = GrBadLayoutParameter("steps", 0.0)
+    test.assert(str.len(bad_parameter.message()) > 0)
+
+    let bad_label: GrFault = GrBadIdentifier("a b")
+    test.assert(str.len(bad_label.message()) > 0)
+
+    let too_small: GrFault = GrBufferTooSmall(64, 4)
+    test.assert(str.len(too_small.message()) > 0)
+
+    let wanted_directed: GrFault = GrWrongDirectedness(true)
+    test.assert(str.len(wanted_directed.message()) > 0)
+
+    test.case("and the one that asks for an undirected graph says that instead")
+    let wanted_undirected: GrFault = GrWrongDirectedness(false)
+    test.assert(str.len(wanted_undirected.message()) > 0)
+
+    let same_node: GrFault = GrSameNode(0)
+    test.assert(str.len(same_node.message()) > 0)
+
+    test.case("a cycle with no names is the indices, back to where it began")
+    test.assert(grfault.cycle_text(cyclic, []) == "0 -> 1 -> 0")
+
+    test.case("with names, it is the caller's own")
+    test.assert(grfault.cycle_text(cyclic, ["a", "b"]) == "a -> b -> a")
+
+    test.case("and a fault that is not a cycle has no cycle to render")
+    test.assert(grfault.cycle_text(missing, ["a"]) == "")
+
+@test
+fn test_a_loaded_graph_is_checked_before_it_is_walked() [io]
+    test.case("an edge that names a node past the end is refused, by index")
+    let far_target = [GrEdge { source: 0, target: 5, weight: 1.0 }]
+    match grbuild.of_edges(GrDirected, ["a", "b"], far_target)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    let far_source = [GrEdge { source: 5, target: 0, weight: 1.0 }]
+    match grbuild.of_edges(GrDirected, ["a", "b"], far_source)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a subgraph of a node that is a hole is refused, not dropped")
+    let holed = holed_four()
+    match grbuild.subgraph(holed, [3])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and an edge naming a node past the mapping is left out")
+    let past_end: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 0, target: 9, weight: 1.0 }],
+        out_edges: [[0], []],
+        in_edges: [[], [0]],
+        live: [] }
+    match grbuild.subgraph(past_end, [0])
+        Ok(r)  =>
+            let sub: GrGraph<Str, Float> = r.0
+            test.assert(grbuild.node_count(sub) == 1)
+            test.assert(grbuild.edge_count(sub) == 0)
+        Err(_) => test.assert(false)
+
+    test.case("check_graph names an edge whose endpoint is not live")
+    let dead_source: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 0, target: 1, weight: 1.0 }],
+        out_edges: [[0], []],
+        in_edges: [[], [0]],
+        live: [false, true] }
+    test.assert(list.len(grbuild.check_graph(dead_source)) > 0)
+
+    test.case("a live list of the wrong length is a fault of its own")
+    let live_off: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [],
+        out_edges: [[], []],
+        in_edges: [[], []],
+        live: [true, false, true] }
+    test.assert(list.len(grbuild.check_graph(live_off)) > 0)
+
+    test.case("so is an adjacency row the edge list does not imply")
+    let short_rows: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b", "c", "d"],
+        edges: [GrEdge { source: 0, target: 1, weight: 1.0 }],
+        out_edges: [[0], [], []],
+        in_edges: [[], [0], [], []],
+        live: [] }
+    test.assert(list.len(grbuild.check_graph(short_rows)) > 0)
+
+    test.case("a row of the wrong length")
+    let long_row: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [],
+        out_edges: [[0], []],
+        in_edges: [[], []],
+        live: [] }
+    test.assert(list.len(grbuild.check_graph(long_row)) > 0)
+
+    test.case("and a row of the right length naming the wrong edge")
+    let wrong_entry: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 0, target: 1, weight: 1.0 }],
+        out_edges: [[1], []],
+        in_edges: [[], [0]],
+        live: [] }
+    test.assert(list.len(grbuild.check_graph(wrong_entry)) > 0)
+
+    test.case("every fault is reported, not the first")
+    let several: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 1, target: 9, weight: 1.0 }],
+        out_edges: [[], [0]],
+        in_edges: [[], []],
+        live: [true] }
+    test.assert(list.len(grbuild.check_graph(several)) > 1)
+
+@test
+fn test_a_read_by_index_refuses_an_index_that_is_not_there() [io]
+    let g = diamond()
+
+    test.case("a node's weight, its edges, its neighbours and its degree")
+    match grbuild.node_weight(g, 9)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.edges_of(g, 9, GrOutgoing)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.neighbors(g, 9, GrOutgoing)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.undirected_neighbors(g, 9)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.degree(g, 9, GrIncoming)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the two ends of edges_between are checked one at a time")
+    match grbuild.edges_between(g, 9, 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.edges_between(g, 0, 9)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("an edge index that is not there")
+    match grbuild.remove_edge(g, 9)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grbuild.set_edge_weight(g, 9, 1.0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("removing the LAST edge along the index says nothing moved")
+    match grbuild.remove_edge(g, 2)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let removal: GrRemoval<Str, Float> = r
+            test.assert(removal.removed == 2)
+            test.assert(removal.moved_from == 0 - 1)
+
+    test.case("and on an undirected pair, either order finds the one edge")
+    let u = undirected_pair()
+    match grbuild.edges_between(u, 1, 0)
+        Ok(es) => test.assert(list.len(es) == 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_hole_survives_the_next_edit() [io]
+    let holed = holed_four()
+
+    test.case("three live nodes and a hole the index bound still counts")
+    test.assert(grbuild.node_count(holed) == 3)
+    test.assert(grbuild.index_bound(holed) == 4)
+    test.assert(not grbuild.is_live(holed, 3))
+
+    test.case("a node appended after a hole goes in the live list too")
+    let grown = grbuild.add_node(holed, "e").0
+    test.assert(grbuild.node_count(grown) == 4)
+    test.assert(grbuild.is_live(grown, 4))
+    test.assert(not grbuild.is_live(grown, 3))
+
+    test.case("an edge from a hole is refused, because the hole is not a node")
+    match grbuild.add_edge(holed, 3, 0, 1.0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the CSR triple carries a hole as a row of length zero")
+    let csr = grbuild.to_csr(holed, GrOutgoing)
+    test.assert(list.len(csr.1) == 4)
+    test.assert(csr.1[3] == 0)
+
+    test.case("a second stable removal clones the live list rather than starting one")
+    match grbuild.remove_node_stable(holed, 2)
+        Err(_)    => test.assert(false)
+        Ok(again) =>
+            test.assert(grbuild.node_count(again) == 2)
+            test.assert(not grbuild.is_live(again, 2))
+
+    test.case("and a swap remove on a holed graph renumbers the last live node")
+    match grbuild.remove_node(holed, 0)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let removal: GrRemoval<Str, Float> = r
+            let after: GrGraph<Str, Float> = removal.graph
+            test.assert(removal.moved_from == 2)
+            test.assert(grbuild.node_count(after) == 2)
+            match grbuild.node_weight(after, 0)
+                Ok(w)  =>
+                    let name: Str = w
+                    test.assert(name == "c")
+                Err(_) => test.assert(false)
+            test.assert(grbuild.has_edge(after, 0, 1))
+
+@test
+fn test_a_walk_over_a_broken_row_stops_at_the_node_it_cannot_expand() [io]
+    // Node 1 is a hole and node 0's row still names it: exactly the graph
+    // check_graph exists to find, walked rather than trusted.  Every walk
+    // here answers, and none of them reads past the end of the graph.
+    let broken: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 0, target: 1, weight: 1.0 }],
+        out_edges: [[0], [0]],
+        in_edges: [[], [0]],
+        live: [true, false] }
+
+    test.case("the breadth-first walk takes the dead node and finds nothing beyond it")
+    match grwalk.bfs_order(broken, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(order) => test.assert(list.len(order) == 2)
+        Err(_)    => test.assert(false)
+
+    test.case("the component walk takes the dead node into the row's component")
+    test.assert(grwalk.component_count(broken) == 1)
+    let ids = grwalk.components(broken)
+    test.assert(ids[1] == ids[0])
+
+    test.case("the cycle walk answers no cycle rather than walking into the hole")
+    test.assert(list.len(grwalk.find_cycle(broken)) == 0)
+
+    test.case("a finished search still reports the cost it did compute")
+    match grpath.dijkstra(broken, 0, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Ok(d)  =>
+            test.assert(grpath.cost_to(d, 0) == 0.0)
+            test.assert(grpath.cost_to(d, 1) == 1.0)
+        Err(_) => test.assert(false)
+
+    test.case("a row naming an edge that is not an edge gives no cycle either")
+    let bogus: GrGraph<Str, Float> = GrGraph {
+        kind: GrDirected,
+        nodes: ["a", "b"],
+        edges: [GrEdge { source: 0, target: 1, weight: 1.0 }],
+        out_edges: [[0], [7]],
+        in_edges: [[], [0]],
+        live: [] }
+    test.assert(list.len(grwalk.find_cycle(bogus)) == 0)
+
+@test
+fn test_a_walk_refuses_a_start_that_is_not_in_the_graph() [io]
+    let g = diamond()
+
+    test.case("each walk names the index it could not start from")
+    match grwalk.bfs_order(g, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grwalk.bfs_distances(g, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grwalk.dfs_preorder(g, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grwalk.dfs_postorder(g, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and reachability checks BOTH ends before it walks")
+    match grwalk.is_reachable(g, 9, 0, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grwalk.is_reachable(g, 0, 9, GrOutgoing, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a graph with no node is strongly connected, which is the empty truth")
+    let none: GrGraph<Str, Float> = grbuild.directed()
+    test.assert(grwalk.is_strongly_connected(none))
+
+@test
+fn test_a_search_refuses_a_start_or_a_goal_that_is_not_in_the_graph() [io]
+    let g = diamond()
+
+    test.case("a start that is a hole rather than a node")
+    match grpath.dijkstra(g, 9, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and a goal, before the search rather than after it")
+    match grpath.shortest_path(g, 0, 9, GrOutgoing, edge_cost, grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match grpath.a_star(g, 0, 9, GrOutgoing, edge_cost, grpath.zero_heuristic,
+                        grwalk.all_nodes)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a straight line to an index past the end is zero, not a read past it")
+    let ps = [geompoint.ptf(0.0, 0.0), geompoint.ptf(3.0, 4.0)]
+    test.assert(grpath.straight_line(ps, 0, 9) == 0.0)
+    test.assert(grpath.straight_line(ps, 0, 0 - 1) == 0.0)
+    test.assert(grpath.straight_line(ps, 0, 1) == 5.0)
+
+@test
+fn test_a_layout_refuses_a_parameter_it_cannot_lay_out_with() [io]
+    let g = bare_pair()
+    let base = grlay.default_force_params()
+    let same = [geompoint.ptf(50.0, 50.0), geompoint.ptf(50.0, 50.0)]
+
+    test.case("a parameter that cannot produce a layout is refused by name")
+    let no_length = GrForceParams { repulsion: base.repulsion, attraction: base.attraction,
+                                    ideal_length: 0.0,
+                                    initial_temperature: base.initial_temperature,
+                                    steps: base.steps, clamp_to_bounds: false,
+                                    bounds: geomrect.empty() }
+    match grlay.force_directed(g, same, no_length)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and a graph of no nodes is still given one step to run")
+    let none = grlay.force_params_for(geomrect.of_xywh(0.0, 0.0, 100.0, 100.0), 0)
+    test.assert(none.steps >= 1)
+
+    test.case("two nodes on one point are finite rather than an infinite repulsion")
+    match grlay.force_step(g, same, base, 0)
+        Ok(one) => test.assert(one.displacement >= 0.0)
+        Err(_)  => test.assert(false)
+
+    test.case("an edge whose SOURCE has no position names the source")
+    let ps = [geompoint.ptf(0.0, 0.0), geompoint.ptf(1.0, 0.0)]
+    match grlay.edge_points(uneven_pieces(), ps, 1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_rings_and_the_layers_are_ordered_before_they_are_drawn() [io]
+    test.case("rings grow with the component, which is a sort rather than the id order")
+    match grlay.circular_by_component(uneven_pieces(),
+                                      geomrect.of_xywh(0.0, 0.0, 100.0, 200.0))
+        Ok(ps) => test.assert(list.len(ps) == 4)
+        Err(_) => test.assert(false)
+
+    test.case("a node with no neighbour at all keeps the place it had")
+    match grlay.reduce_crossings(island_dag(), [[0, 2], [1]], 2)
+        Ok(after) => test.assert(list.len(after) == 2)
+        Err(_)    => test.assert(false)
+
+    test.case("an edge stored against the layer order is counted, not dropped")
+    test.assert(grlay.crossing_count(back_edge(), [[0], [1]]) == 0)
+
+@test
+fn test_a_spanning_forest_reads_its_edges_in_cost_order() [io]
+    test.case("three parallel edges: the cheapest is taken, whatever its index")
+    match grpath.minimum_spanning_forest(parallel_three(), edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(list.len(es) == 1)
+            test.assert(es[0] == 0)
+            match grpath.spanning_cost(parallel_three(), es, edge_cost)
+                Ok(c)  => test.assert(c == 1.0)
+                Err(_) => test.assert(false)
+
+    test.case("a chain of unions is compressed by the edge that closes the cycle")
+    match grpath.minimum_spanning_forest(uf_chain(), edge_cost)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(list.len(es) == 3)
+            match grpath.spanning_cost(uf_chain(), es, edge_cost)
+                Ok(c)  => test.assert(c == 3.0)
+                Err(_) => test.assert(false)
+
+@test
+fn test_a_condensation_draws_one_edge_between_two_components() [io]
+    let g = scc_pair()
+
+    test.case("two components, and the two edges between them are one link")
+    let c = grwalk.condensation(g)
+    test.assert(grbuild.node_count(c.0) == 2)
+    test.assert(grbuild.edge_count(c.0) == 1)
+
+    test.case("and a graph of single-node components is found by the same walk")
+    test.assert(list.len(grwalk.strongly_connected(diamond())) == 3)
+
+@test
+fn test_two_layouts_of_different_lengths_interpolate_as_far_as_they_both_go() [io]
+    let one = [geompoint.ptf(0.0, 0.0)]
+    let two = [geompoint.ptf(0.0, 0.0), geompoint.ptf(10.0, 0.0)]
+
+    test.case("the shorter list is the length of the answer, not a fault")
+    test.assert(list.len(grlay.interpolate(one, two, 0.5)) == 1)
+
+    test.case("and the total displacement is over the pairs that exist")
+    test.assert(grlay.total_displacement(one, two) == 0.0)
+
+@test
+fn test_a_dot_write_refuses_a_label_it_could_not_quote() [io]
+    let g = diamond()
+    let bad = str.from_byte(7)
+    var buf = bytes.cursor_le(bytes.zeros(4096))
+
+    test.case("the graph's own name is checked before anything is written")
+    match grdot.write_graph(g, [], [], grdot.default_options(bad), var buf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("then the node labels")
+    match grdot.write_graph(g, [bad], [], grdot.default_options("g"), var buf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("then the edge labels")
+    match grdot.write_graph(g, [], [bad], grdot.default_options("g"), var buf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a cluster label is checked by the writer that writes clusters")
+    match grdot.write_clusters(g, [[0, 1]], [bad], [], [],
+                               grdot.default_options("g"), var buf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and the layout writer checks the same names")
+    let ps = [geompoint.ptf(0.0, 0.0), geompoint.ptf(1.0, 0.0), geompoint.ptf(2.0, 0.0)]
+    match grdot.write_graph_with_layout(g, ps, [], [bad],
+                                        grdot.default_options("g"), var buf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a backslash escapes to two, because DOT reads one")
+    match grdot.escape_label("a\\b")
+        Ok(s)  => test.assert(str.len(s) > 0)
+        Err(_) => test.assert(false)

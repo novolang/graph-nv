@@ -1,9 +1,6 @@
 // grbuild_tests.nv — the index rules, which are the part of a graph
 // library that produces bugs nobody can see.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: graph-nv.<module>.<fn>`.
-//
 // THE CASES ARE THE REMOVALS.  Adding is where every graph library
 // agrees; removing is where they differ, and a caller holding an index
 // across a removal is holding a different node afterwards under one
@@ -124,7 +121,7 @@ fn test_a_stable_remove_leaves_a_hole_and_index_bound_is_how_you_see_it() [io]
 
             test.case("which is the whole difference between the two numbers")
             test.assert(grbuild.is_live(holed, 0))
-            test.assert(grbuild.is_live(holed, 1) == false)
+            test.assert(not grbuild.is_live(holed, 1))
             test.assert(grbuild.is_live(holed, 2))
 
             test.case("and every index a caller held is still the node it was")
@@ -317,7 +314,7 @@ fn test_the_bulk_constructors_build_the_graph_one_call_at_a_time_would() [io]
     test.case("and the kind it was given is the kind it has")
     test.assert(grbuild.is_directed(reserved))
     let plain: GrGraph<Str, Float> = grbuild.undirected()
-    test.assert(grbuild.is_directed(plain) == false)
+    test.assert(not grbuild.is_directed(plain))
 
     test.case("of_edges takes the node weights and the edge list a file arrives as")
     let edges = [GrEdge { source: 0, target: 1, weight: 1.0 },
@@ -330,7 +327,7 @@ fn test_the_bulk_constructors_build_the_graph_one_call_at_a_time_would() [io]
             test.assert(grbuild.node_count(built) == 3)
             test.assert(grbuild.edge_count(built) == 3)
             test.assert(grbuild.has_edge(built, 0, 2))
-            test.assert(grbuild.has_edge(built, 2, 0) == false)
+            test.assert(not grbuild.has_edge(built, 2, 0))
 
 @test
 fn test_an_edge_is_read_by_index_and_removed_by_swap() [io]
@@ -358,7 +355,7 @@ fn test_an_edge_is_read_by_index_and_removed_by_swap() [io]
             test.assert(removal.moved_from == 2)
             let after: GrGraph<Str, Float> = removal.graph
             test.assert(grbuild.edge_count(after) == 2)
-            test.assert(grbuild.has_edge(after, 0, 1) == false)
+            test.assert(not grbuild.has_edge(after, 0, 1))
 
 @test
 fn test_a_weight_is_replaced_in_place_and_every_index_stays_put() [io]

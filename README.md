@@ -11,12 +11,6 @@ its layout vocabulary is
 The points a layout answers are
 [geometry-nv](https://novo-lang.org/packages/geometry-nv)'s.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What the pieces are
 
 A **node** is a point in the graph and an **edge** joins two of them. In
@@ -101,10 +95,7 @@ fn main() [io]
                 Ok(reached) => println("${list.len(reached)} reachable")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: graph-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -219,9 +210,11 @@ every node. Take the second when you will ask about more than one goal.
 
 ## What is not included
 
-- **Bellman-Ford and the Floyd-Warshall algorithm over negative
-  weights.** See rule 8. `grpath.all_pairs` runs Dijkstra from each
-  node, so it inherits the same restriction.
+- **Bellman-Ford, and all-pairs distances over negative weights.** See
+  rule 8. `grpath.all_pairs` uses Floyd-Warshall: one distance matrix
+  recomputed in place, rather than one search per node, and it refuses a
+  negative edge weight rather than answering a table that is not the
+  shortest.
 - **Maximum flow, matching and graph isomorphism.**
 - **A DOT reader.** `grdot` writes only.
 - **Drawing.** A layout answers positions. Take them to
@@ -251,8 +244,11 @@ every node. Take the second when you will ask about more than one goal.
 ## Tests
 
 ```bash
-novo test tests/grbuild_tests.nv      # 9 tests: the graph and the two removals
-novo test tests/grlay_tests.nv        # 6 tests: the three layouts and their determinism
+novo test tests/grbuild_tests.nv      # 14 tests: the graph and the two removals
+novo test tests/grpath_tests.nv       # 11 tests: the searches and the spanning forest
+novo test tests/grlay_tests.nv        # 14 tests: the three layouts and their determinism
+novo test tests/graph_edge_tests.nv   # 20 tests: the cases the suite above leaves out
+novo test tests/graph_guard_tests.nv  # 13 tests: the refusals and a graph a decoder built
 ```
 
 petgraph is the reference for the index model, the two removal rules and
@@ -267,42 +263,17 @@ start answers nothing, that a missing path is an empty path rather than
 a failure, that a negative cost is refused, that a cycle comes back with
 its nodes, and that a layout run twice from one seed gives one answer.
 
-The tests compile today and fail at run, each on the
-`not implemented: graph-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at a
-time as bodies land.
+`tests/graph_edge_tests.nv` is the supplementary suite: a cycle long
+enough for a recursive walk to be caught by it, a node no start can
+reach, a self-loop and a duplicate edge in both directions, an
+undirected graph's traversal, and the holes a graph with removed nodes
+carries.
 
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `grbuild.GrGraph`, `.GrEdge`, `.GrRemoval`, `.GrKind`, `.GrDirection` | declared |
-| `grwalk.GrFrontier`, `grpath.GrPath`, `.GrDistances` | declared |
-| `grlay.GrLayoutStep`, `.GrForceParams`, `grdot.GrDotOptions`, `grfault.GrFault` | declared |
-| `grbuild.directed`, `.undirected`, `.with_capacity`, `.of_edges`, `.of_csr` | no |
-| `grbuild.add_node`, `.add_edge`, `.remove_node`, `.remove_node_stable`, `.remove_edge` | no |
-| `grbuild.set_node_weight`, `.set_edge_weight` | no |
-| `grbuild.node_count`, `.edge_count`, `.index_bound`, `.is_live`, `.live_nodes`, `.is_directed` | no |
-| `grbuild.node_weight`, `.edge_at`, `.edges_of`, `.neighbors`, `.undirected_neighbors` | no |
-| `grbuild.has_edge`, `.edges_between`, `.degree`, `.reversed`, `.subgraph`, `.to_csr`, `.check_graph` | no |
-| `grwalk.all_nodes`, `.no_nodes` | no |
-| `grwalk.bfs_order`, `.bfs_order_from`, `.bfs_distances`, `.bfs_start`, `.bfs_step`, `.frontier_reached` | no |
-| `grwalk.dfs_preorder`, `.dfs_postorder`, `.is_reachable` | no |
-| `grwalk.topological_order`, `.has_cycle`, `.find_cycle`, `.layers` | no |
-| `grwalk.components`, `.component_count`, `.component_nodes`, `.is_connected`, `.two_colouring` | no |
-| `grwalk.strongly_connected`, `.scc_of_node`, `.condensation`, `.is_strongly_connected` | no |
-| `grpath.zero_heuristic`, `.unit_cost`, `.straight_line`, `.heuristic_is_consistent` | no |
-| `grpath.dijkstra`, `.dijkstra_from`, `.shortest_path`, `.a_star`, `.all_pairs` | no |
-| `grpath.path_to`, `.cost_to`, `.was_reached` | no |
-| `grpath.minimum_spanning_forest`, `.spanning_cost`, `.spanning_tree_from` | no |
-| `grlay.default_force_params`, `.force_params_for`, `.seed_from_hash`, `.check_seed` | no |
-| `grlay.circular`, `.circular_by_component`, `.layered`, `.reduce_crossings`, `.crossing_count` | no |
-| `grlay.force_step`, `.force_directed`, `.total_displacement`, `.interpolate` | no |
-| `grlay.layout_bounds`, `.fit_to`, `.edge_points` | no |
-| `grdot.debug_options`, `.default_options`, `.dot_bound`, `.node_label` | no |
-| `grdot.write_graph`, `.write_graph_with_layout`, `.write_clusters` | no |
-| `grdot.is_bare_identifier`, `.escape_label`, `.bad_labels` | no |
-| `grfault`'s eleven variants, `.no_such_node`, `.is_about_the_graph`, `.cycle_of`, `.cycle_text` | no |
+`tests/graph_guard_tests.nv` is its companion, and its cases are the
+calls that must not answer: every fault constructed by hand and read
+back, a graph a decoder built from bytes the file did not have to be
+honest about, every index a caller can get wrong, and the two bounds a
+layout and a DOT write have to refuse.
 
 ## Licence
 

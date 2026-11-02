@@ -1,7 +1,5 @@
 // grdot.nv — DOT export, into a cursor the caller sized.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // DOT IS THE FORMAT A GRAPH GETS LOOKED AT IN.  A layout this package
 // computes is for a program to draw; a DOT file is for a person to pipe
 // into Graphviz and look at, which is what anybody debugging a graph
@@ -34,7 +32,240 @@
 // file wants to reuse one buffer, and one writing a twelve-node
 // diagnostic wants one call.
 
+use std.list
+use std.str
+use std.bytes
 use geompoint
+use grbuild
+use grfault
+
+// ── Private helpers ─────────────────────────────────────────────────
+
+// A list of `n` copies of one value.
+fn filled<A>(n: Int, value: A) -> [A]
+    var out: [A] = list.map(0..n, i => value)
+    out
+
+// Whether a positions list has an entry for a node index.
+fn has_position(positions: [geompoint.GeomPointF], index: Int) -> Bool
+    index >= 0 and index < list.len(positions)
+
+// Whether a byte is an ASCII digit.
+fn digit_byte(b: Int) -> Bool
+    b >= 48 and b <= 57
+
+// Whether a byte may start a DOT name: a letter or an underscore.
+fn name_start(b: Int) -> Bool
+    b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 95
+
+// Whether a byte may continue a DOT name.
+fn name_body(b: Int) -> Bool
+    name_start(b) or digit_byte(b)
+
+// The first byte a DOT quoted string has no escape for, or `-1`.
+//
+// A byte below the space, other than the newline this module escapes,
+// and the delete byte.  Graphviz takes those literally, which is not a
+// label but a line a reader's editor turns into something else — and
+// the one thing this writer may not do is answer a file that parses on
+// this machine and not on somebody else's.
+fn first_bad_byte(text: Str) -> Int
+    var bad = 0 - 1
+    for i in 0..str.len(text)
+        let c = str.byte_at_or(text, i, 0)
+        if bad < 0 and (c < 32 and c != 10 or c == 127)
+            bad = i
+    bad
+
+// Whether a label cannot be written.
+fn label_fails(text: Str) -> Bool
+    first_bad_byte(text) >= 0
+
+// The first of the caller's labels that cannot be written, or the empty
+// string when they all can — the empty string being a label that
+// escapes to itself, so it cannot collide with a real one.
+fn first_bad_label(name: Str, node_labels: [Str], edge_labels: [Str], cluster_labels: [Str]) -> Str
+    if label_fails(name)
+        return name
+    for s in node_labels
+        if label_fails(s)
+            return s
+    for s in edge_labels
+        if label_fails(s)
+            return s
+    for s in cluster_labels
+        if label_fails(s)
+            return s
+    ""
+
+// A label escaped for a DOT quoted string.
+//
+// The total form of `escape_label`, for a label already checked: the
+// public one answers a `Result` so a caller can see which text it
+// refused, and a writer that has run `bad_labels` over its input does
+// not need to ask again per label.
+fn escaped(text: Str) -> Str
+    var out = ""
+    for i in 0..str.len(text)
+        let c = str.byte_at_or(text, i, 0)
+        if c == 34
+            out = out + "\\\""
+        else if c == 92
+            out = out + "\\\\"
+        else if c == 10
+            out = out + "\\n"
+        else
+            out = out + str.from_byte(c)
+    out
+
+// A label as a DOT quoted string.
+fn quoted(text: Str) -> Str
+    "\"" + escaped(text) + "\""
+
+// The keyword a graph of this kind is introduced by.
+fn kind_word(directed: Bool) -> Str
+    if directed
+        "digraph"
+    else
+        "graph"
+
+// The connector between two endpoints.
+fn connect(directed: Bool) -> Str
+    if directed
+        " -> "
+    else
+        " -- "
+
+// A bracketed attribute list, or nothing at all when there are none.
+//
+// The empty brackets DOT allows are left out: a file full of `[]` reads
+// like a mistake, and a reader looking for the interesting attributes
+// has to skip them.
+fn attr_list(attrs: [Str]) -> Str
+    if list.len(attrs) == 0
+        ""
+    else
+        " [" + str.join(attrs, ", ") + "]"
+
+// A position as Graphviz wants it under `neato -n`.
+//
+// The trailing `!` is Graphviz's instruction to keep the point as given
+// rather than running its own spring embedder over it.
+fn pos_text(p: geompoint.GeomPointF) -> Str
+    str.from_float(p.x) + "," + str.from_float(p.y) + "!"
+
+// One node statement, indented.
+fn node_statement(node_labels: [Str], o: GrDotOptions, positions: [geompoint.GeomPointF], node: Int,
+                  indent: Str) -> Str
+    var attrs: [Str] = []
+    if o.show_indices
+        attrs = list.push(attrs, "xlabel=\"" + str.from_int(node) + "\"")
+    if has_position(positions, node)
+        attrs = list.push(attrs, "pos=\"" + pos_text(positions[node]) + "\"")
+    indent + quoted(node_label(node_labels, node)) + attr_list(attrs) + ";\n"
+
+// One node statement per live node of the graph.
+fn node_text<N, E>(g: GrGraph<N, E>, node_labels: [Str], o: GrDotOptions,
+                   positions: [geompoint.GeomPointF]) -> Str
+    var text = ""
+    for i in 0..grbuild.index_bound(g)
+        if grbuild.is_live(g, i)
+            text = text + node_statement(node_labels, o, positions, i, "  ")
+    text
+
+// One edge statement per live edge of the graph.
+//
+// An edge naming a node `remove_node_stable` took out is left out: DOT
+// would create the endpoint it does not know, which draws an edge to a
+// node the graph does not have.  An edge with no label in the caller's
+// list is written without one, which is how DOT draws an unlabelled
+// edge rather than an edge labelled with its index.
+fn edge_text<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str], o: GrDotOptions) -> Str
+    let directed = grbuild.is_directed(g)
+    var text = ""
+    for e in 0..grbuild.edge_count(g)
+        let edge = g.edges[e]
+        if grbuild.is_live(g, edge.source) and grbuild.is_live(g, edge.target)
+            var attrs: [Str] = []
+            if e < list.len(edge_labels)
+                attrs = list.push(attrs, "label=\"" + escaped(edge_labels[e]) + "\"")
+            text = text + "  " + quoted(node_label(node_labels, edge.source))
+            text = text + connect(directed) + quoted(node_label(node_labels, edge.target))
+            text = text + attr_list(attrs) + ";\n"
+    text
+
+// The statements every document starts with: the kind, the name, and
+// the three attribute defaults.
+fn header_text<N, E>(g: GrGraph<N, E>, o: GrDotOptions) -> Str
+    var text = kind_word(grbuild.is_directed(g)) + " " + quoted(o.name) + " {\n"
+    if list.len(o.graph_attrs) > 0
+        text = text + "  graph" + attr_list(o.graph_attrs) + ";\n"
+    if list.len(o.node_attrs) > 0
+        text = text + "  node" + attr_list(o.node_attrs) + ";\n"
+    if list.len(o.edge_attrs) > 0
+        text = text + "  edge" + attr_list(o.edge_attrs) + ";\n"
+    text
+
+// The whole document, nodes then edges.
+fn graph_text<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str], o: GrDotOptions,
+                    positions: [geompoint.GeomPointF]) -> Str
+    var text = header_text(g, o)
+    text = text + node_text(g, node_labels, o, positions)
+    text = text + edge_text(g, node_labels, edge_labels, o)
+    text + "}\n"
+
+// The whole document, with the clusters as `subgraph cluster_<n>`
+// blocks and the edges after them.
+//
+// A node in no cluster is written after the blocks rather than dropped:
+// a caller dumping one component of a graph is still drawing the graph,
+// and an edge to a node nobody declared is a DOT file that draws a
+// stray node rather than a missing one.
+fn cluster_text<N, E>(g: GrGraph<N, E>, clusters: [[Int]], cluster_labels: [Str],
+                      node_labels: [Str], edge_labels: [Str], o: GrDotOptions) -> Str
+    let bound = grbuild.index_bound(g)
+    var claimed = filled(bound, false)
+    var text = header_text(g, o)
+    for k in 0..list.len(clusters)
+        text = text + "  subgraph cluster_" + str.from_int(k) + " {\n"
+        if k < list.len(cluster_labels)
+            text = text + "    label=\"" + escaped(cluster_labels[k]) + "\";\n"
+        for i in 0..list.len(clusters[k])
+            let node = clusters[k][i]
+            if grbuild.is_live(g, node) and node < bound
+                claimed[node] = true
+                text = text + node_statement(node_labels, o, [], node, "    ")
+        text = text + "  }\n"
+    for i in 0..bound
+        if grbuild.is_live(g, i) and not claimed[i]
+            text = text + node_statement(node_labels, o, [], i, "  ")
+    text = text + edge_text(g, node_labels, edge_labels, o)
+    text + "}\n"
+
+// The room the attribute defaults need.
+fn attrs_bound(o: GrDotOptions) -> Int
+    var bound = 0
+    for a in o.graph_attrs
+        bound = bound + str.len(a) * 2 + 32
+    for a in o.node_attrs
+        bound = bound + str.len(a) * 2 + 32
+    for a in o.edge_attrs
+        bound = bound + str.len(a) * 2 + 32
+    bound
+
+// Text into the cursor, or `GrBufferTooSmall` and nothing written.
+//
+// The whole document is built as text first and the room it needs is
+// known before a byte moves: a cursor that cannot hold it is refused
+// with the buffer untouched, and a write that would run past the end
+// panics rather than truncating, so the check is the check between the
+// two.
+fn write_text(var dst: Cursor, text: Str) -> Result<Int, GrFault>
+    let need = str.len(text)
+    if dst.remaining() < need
+        return Err(GrBufferTooSmall(need, dst.remaining()))
+    dst.put_bytes(bytes.from_str(text))
+    Ok(need)
 
 // How a DOT graph is rendered.
 pub struct GrDotOptions
@@ -69,11 +300,13 @@ pub struct GrDotOptions
 //     println(grdot.debug_options().name)
 // ```
 pub fn debug_options() -> GrDotOptions
-    todo("graph-nv.grdot.debug_options")
+    GrDotOptions { name: "G", graph_attrs: [], node_attrs: [], edge_attrs: [],
+                   show_indices: true, use_positions: false }
 
 // The options a presentable diagram wants.
 pub fn default_options(name: Str) -> GrDotOptions
-    todo("graph-nv.grdot.default_options")
+    GrDotOptions { name: name, graph_attrs: [], node_attrs: [], edge_attrs: [],
+                   show_indices: false, use_positions: false }
 
 // An upper bound on the bytes a DOT rendering needs.
 //
@@ -83,7 +316,20 @@ pub fn default_options(name: Str) -> GrDotOptions
 // it can allocate before it knows which labels escape.
 pub fn dot_bound<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str],
                        o: GrDotOptions) -> Int
-    todo("graph-nv.grdot.dot_bound")
+    var bound = 64 + str.len(o.name) * 2 + attrs_bound(o)
+    for i in 0..grbuild.index_bound(g)
+        if grbuild.is_live(g, i)
+            bound = bound + str.len(node_label(node_labels, i)) * 2 + 128
+    for e in 0..grbuild.edge_count(g)
+        let edge = g.edges[e]
+        if grbuild.is_live(g, edge.source) and grbuild.is_live(g, edge.target)
+            var extra = 0
+            if e < list.len(edge_labels)
+                extra = str.len(edge_labels[e]) * 2
+            bound = bound + str.len(node_label(node_labels, edge.source)) * 2
+            bound = bound + str.len(node_label(node_labels, edge.target)) * 2
+            bound = bound + extra + 160
+    bound
 
 // The graph as DOT, written into a cursor the caller sized.
 //
@@ -93,7 +339,18 @@ pub fn dot_bound<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str],
 // truncation and draws a graph that is missing edges.
 pub fn write_graph<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str], o: GrDotOptions,
                          var dst: Cursor) -> Result<Int, GrFault>
-    todo("graph-nv.grdot.write_graph")
+    if o.use_positions
+        // This call has no layout to write positions from, and a
+        // caller that asked for them is asking for a file this cannot
+        // produce.  `write_graph_with_layout` is that call.
+        return Err(GrBadLayoutParameter("use_positions", 1.0))
+    let bad = first_bad_label(o.name, node_labels, edge_labels, [])
+    if bad != ""
+        return Err(GrBadIdentifier(bad))
+    // Built before the cursor is touched, so that a refusal answers a
+    // caller whose buffer is exactly as it was.
+    let text = graph_text(g, node_labels, edge_labels, o, [])
+    write_text(var dst, text)
 
 // The graph as DOT with a `pos` attribute per node, from a layout.
 //
@@ -104,7 +361,11 @@ pub fn write_graph<N, E>(g: GrGraph<N, E>, node_labels: [Str], edge_labels: [Str
 pub fn write_graph_with_layout<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF],
                                      node_labels: [Str], edge_labels: [Str], o: GrDotOptions,
                                      var dst: Cursor) -> Result<Int, GrFault>
-    todo("graph-nv.grdot.write_graph_with_layout")
+    let bad = first_bad_label(o.name, node_labels, edge_labels, [])
+    if bad != ""
+        return Err(GrBadIdentifier(bad))
+    let text = graph_text(g, node_labels, edge_labels, o, positions)
+    write_text(var dst, text)
 
 // A subgraph as DOT, for a caller dumping one component or one
 // neighbourhood.
@@ -116,7 +377,13 @@ pub fn write_graph_with_layout<N, E>(g: GrGraph<N, E>, positions: [geompoint.Geo
 pub fn write_clusters<N, E>(g: GrGraph<N, E>, clusters: [[Int]], cluster_labels: [Str],
                             node_labels: [Str], edge_labels: [Str], o: GrDotOptions,
                             var dst: Cursor) -> Result<Int, GrFault>
-    todo("graph-nv.grdot.write_clusters")
+    if o.use_positions
+        return Err(GrBadLayoutParameter("use_positions", 1.0))
+    let bad = first_bad_label(o.name, node_labels, edge_labels, cluster_labels)
+    if bad != ""
+        return Err(GrBadIdentifier(bad))
+    let text = cluster_text(g, clusters, cluster_labels, node_labels, edge_labels, o)
+    write_text(var dst, text)
 
 // ── Identifiers ─────────────────────────────────────────────────────
 
@@ -124,9 +391,23 @@ pub fn write_clusters<N, E>(g: GrGraph<N, E>, clusters: [[Int]], cluster_labels:
 //
 // An alphanumeric name, a numeral, or a quoted string — those are the
 // three, and knowing which a label is decides whether the output is
-// readable or a wall of quotes.
+// readable or a wall of quotes.  A numeral is a bare identifier and a
+// name that starts with a digit is not: `42` needs no quotes and `42a`
+// does, which is DOT's grammar rather than a choice here.
 pub fn is_bare_identifier(text: Str) -> Bool
-    todo("graph-nv.grdot.is_bare_identifier")
+    let n = str.len(text)
+    if n == 0
+        return false
+    let head = str.byte_at_or(text, 0, 0)
+    var all_digits = true
+    var named = name_start(head)
+    for i in 1..n
+        let c = str.byte_at_or(text, i, 0)
+        if not digit_byte(c)
+            all_digits = false
+        if not name_body(c)
+            named = false
+    named or all_digits
 
 // A label escaped for a DOT quoted string.
 //
@@ -135,7 +416,9 @@ pub fn is_bare_identifier(text: Str) -> Bool
 // one DOT actually renders as a line break, which is why a multi-line
 // label works at all — and refuses a byte the format has no escape for.
 pub fn escape_label(text: Str) -> Result<Str, GrFault>
-    todo("graph-nv.grdot.escape_label")
+    if label_fails(text)
+        return Err(GrBadIdentifier(text))
+    Ok(escaped(text))
 
 // Every label in a list that cannot be written.
 //
@@ -143,7 +426,11 @@ pub fn escape_label(text: Str) -> Result<Str, GrFault>
 // caller with a bad label usually has several from the same source and
 // fixing them one per run is several runs.
 pub fn bad_labels(labels: [Str]) -> [Str]
-    todo("graph-nv.grdot.bad_labels")
+    var out: [Str] = []
+    for s in labels
+        if label_fails(s)
+            out = list.push(out, s)
+    out
 
 // The label for a node, given the caller's list.
 //
@@ -151,4 +438,7 @@ pub fn bad_labels(labels: [Str]) -> [Str]
 // makes `write_graph` work with no labels at all — a debugging dump
 // should not require a caller to build a list of numerals.
 pub fn node_label(labels: [Str], index: Int) -> Str
-    todo("graph-nv.grdot.node_label")
+    if index >= 0 and index < list.len(labels)
+        labels[index]
+    else
+        str.from_int(index)
