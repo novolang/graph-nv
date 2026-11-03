@@ -5,11 +5,13 @@ All notable changes to graph-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Fixed
 
 - `grbuild.of_csr` refuses a row whose offset and length reach past the neighbour list, for an offset and a length of any size, and rows that together claim more entries than the list holds.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-11
 
@@ -142,6 +144,10 @@ its argument written beside it.
 - One dependency, **geometry-nv**, load-bearing for the points a
   layout answers and their arithmetic, and for nothing else — the
   graph itself is indices and weights, with no geometry in it.
+
+## 0.0.4 — 2026-10-25
+
+A call that passes a variable to a `var` parameter now writes the `var` marker, which the 0.21.1 compiler asks for (E2050).  The package needs Novo 0.21.1 or later.  A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.3 — 2026-09-28
 
