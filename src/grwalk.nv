@@ -48,13 +48,6 @@ fn unseen<N, E>(g: GrGraph<N, E>) -> [Bool]
     var out: [Bool] = list.map(0..grbuild.index_bound(g), i => false)
     out
 
-// The smaller of two node indices.
-fn smaller(a: Int, b: Int) -> Int
-    if a < b
-        a
-    else
-        b
-
 // The neighbours of a node, as a plain list.
 //
 // `grbuild.neighbors` answers a `Result` because a caller may name a
@@ -265,9 +258,9 @@ fn tarjan<N, E>(g: GrGraph<N, E>, v: Int, var st: GrTarjan)
     for w in joiners(g, v, GrOutgoing)
         if st.index[w] < 0
             tarjan(g, w, var st)
-            st.low[v] = smaller(st.low[v], st.low[w])
+            st.low[v] = math.min(st.low[v], st.low[w])
         else if st.on_stack[w]
-            st.low[v] = smaller(st.low[v], st.index[w])
+            st.low[v] = math.min(st.low[v], st.index[w])
     if st.low[v] == st.index[v]
         var part: [Int] = []
         var done = false

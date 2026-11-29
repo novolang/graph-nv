@@ -61,13 +61,6 @@ fn smaller(a: Float, b: Float) -> Float
     else
         b
 
-// The smaller of two counts.
-fn fewer(a: Int, b: Int) -> Int
-    if a < b
-        a
-    else
-        b
-
 // A list of `n` copies of one value.
 fn filled<A>(n: Int, value: A) -> [A]
     // A counted loop and not `list.map(0..n, i => value)`: the element
@@ -706,7 +699,7 @@ pub fn edge_points<N, E>(g: GrGraph<N, E>, positions: [geompoint.GeomPointF],
 // them.
 pub fn total_displacement(before: [geompoint.GeomPointF], after: [geompoint.GeomPointF]) -> Float
     var total = 0.0
-    for i in 0..fewer(list.len(before), list.len(after))
+    for i in 0..math.min(list.len(before), list.len(after))
         total = total + math.sqrt(geompoint.distance_sq(before[i], after[i]))
     total
 
@@ -718,7 +711,7 @@ pub fn total_displacement(before: [geompoint.GeomPointF], after: [geompoint.Geom
 pub fn interpolate(before: [geompoint.GeomPointF], after: [geompoint.GeomPointF],
                    t: Float) -> [geompoint.GeomPointF]
     var out: [geompoint.GeomPointF] = []
-    for i in 0..fewer(list.len(before), list.len(after))
+    for i in 0..math.min(list.len(before), list.len(after))
         if t <= 0.0
             out = list.push(out, before[i])
         else if t >= 1.0

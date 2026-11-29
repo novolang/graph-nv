@@ -5,6 +5,13 @@ All notable changes to graph-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- grwalk and grlay call `math.min` where they held a private `smaller` (over node indices) and `fewer`.  The `smaller` over floats in grlay stays.  No signature and no answer changes.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.0 — 2026-11-03
 
 ### Fixed
