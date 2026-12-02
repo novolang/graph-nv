@@ -1,6 +1,6 @@
 [package]
 name        = "graph-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "petgraph's shape in novo-lang: directed and undirected graphs over node and edge indices with node and edge weight type parameters, adjacency the value owns, traversals and shortest paths with the cost and the heuristic as named functions the caller supplies, and layout as pure arithmetic over geometry-nv points that a canvas later draws."
 license     = "Apache-2.0"
 
@@ -25,7 +25,7 @@ category    = "science"
 tags        = ["graph", "petgraph", "networkx", "traversal", "dijkstra", "topological-sort", "layout", "dot"]
 repository  = "https://github.com/novolang/graph-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

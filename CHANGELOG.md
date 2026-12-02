@@ -5,6 +5,14 @@ All notable changes to graph-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- Internal: the DOT name check calls `ascii.is_digit`, `ascii.is_ident_start` and `ascii.is_ident` in place of the private `digit_byte`, `name_start` and `name_body`. No public signature and no answer changed.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

@@ -50,18 +50,6 @@ fn filled<A>(n: Int, value: A) -> [A]
 fn has_position(positions: [geompoint.GeomPointF], index: Int) -> Bool
     index >= 0 and index < list.len(positions)
 
-// Whether a byte is an ASCII digit.
-fn digit_byte(b: Int) -> Bool
-    b >= 48 and b <= 57
-
-// Whether a byte may start a DOT name: a letter or an underscore.
-fn name_start(b: Int) -> Bool
-    b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 95
-
-// Whether a byte may continue a DOT name.
-fn name_body(b: Int) -> Bool
-    name_start(b) or digit_byte(b)
-
 // The first byte a DOT quoted string has no escape for, or `-1`.
 //
 // A byte below the space, other than the newline this module escapes,
@@ -400,12 +388,12 @@ pub fn is_bare_identifier(text: Str) -> Bool
         return false
     let head = str.byte_at_or(text, 0, 0)
     var all_digits = true
-    var named = name_start(head)
+    var named = ascii.is_ident_start(head)
     for i in 1..n
         let c = str.byte_at_or(text, i, 0)
-        if not digit_byte(c)
+        if not ascii.is_digit(c)
             all_digits = false
-        if not name_body(c)
+        if not ascii.is_ident(c)
             named = false
     named or all_digits
 
